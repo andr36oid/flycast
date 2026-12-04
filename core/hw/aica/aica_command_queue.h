@@ -23,14 +23,15 @@ public:
 	{
 		try { join(); } catch (...) { }
 		stopping.store(true, std::memory_order_relaxed);
-		published.fetch_add(1, std::memory_order_release);
-		wakeAicaCursor(published);
+		published.fetch_add(1, std::memory_order_seq_cst);
+		oslib::wakeCursor(published);
 		worker.join();
 	}
 
-	void configure(u32 spinMicros)
+	void configure(u32 spinMicros, bool fastJoin = false)
 	{
 		spinNs.store(spinMicros * 1000, std::memory_order_relaxed);
+		skipWake.store(fastJoin, std::memory_order_relaxed);
 		producerNice = getpriority(PRIO_PROCESS, 0);
 		requestedNice.store(producerNice, std::memory_order_relaxed);
 	}
@@ -38,6 +39,20 @@ public:
 	void addSample()
 	{
 		++scheduled;
+		if (scheduled - lastAdvance >= BatchSamples)
+		{
+			stageAdvance();
+			publish();
+		}
+	}
+
+	// Coarse scheduler ticks: account for every sample that has elapsed in
+	// guest time. Publishes at the same batch size as addSample().
+	void advanceTo(u64 sample)
+	{
+		if (sample <= scheduled)
+			return;
+		scheduled = sample;
 		if (scheduled - lastAdvance >= BatchSamples)
 		{
 			stageAdvance();
@@ -62,6 +77,7 @@ public:
 			return;
 		}
 		const u64 started = now();
+		const bool fastJoin = skipWake.load(std::memory_order_relaxed);
 		waitingSince.store(started, std::memory_order_release);
 		bool blocked = false;
 		for (;;)
@@ -72,7 +88,20 @@ public:
 			if (done != tail)
 			{
 				blocked = true;
-				waitForAicaCursor(completed, done);
+				if (fastJoin && now() - started < JoinSpinNs)
+				{
+					cpuRelax();
+					continue;
+				}
+				if (fastJoin)
+				{
+					joinParked.store(true, std::memory_order_relaxed);
+					std::atomic_thread_fence(std::memory_order_seq_cst);
+				}
+				if (oslib::waitForCursor(completed, done))
+					++sleptJoins;
+				if (fastJoin)
+					joinParked.store(false, std::memory_order_relaxed);
 			}
 			publish();
 		}
@@ -98,6 +127,7 @@ public:
 	u64 postedWrites = 0;
 	u64 joinsWithWork = 0;
 	u64 blockedJoins = 0;
+	u64 sleptJoins = 0;
 	u64 joinWaitNs = 0;
 	int producerNice = 0;
 
@@ -112,6 +142,16 @@ private:
 		u32 width;
 	};
 	static constexpr u32 BatchSamples = 44;
+	static constexpr u64 JoinSpinNs = 300000;
+
+	static void cpuRelax()
+	{
+#ifdef __aarch64__
+		asm volatile("yield");
+#else
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+	}
 
 	static u64 now()
 	{
@@ -164,7 +204,14 @@ private:
 			notifiedAt.compare_exchange_strong(unset, now(), std::memory_order_relaxed);
 		}
 		published.store(tail, std::memory_order_release);
-		wakeAicaCursor(published);
+		if (!skipWake.load(std::memory_order_relaxed))
+			oslib::wakeCursor(published);
+		else
+		{
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			if (parked.load(std::memory_order_relaxed))
+				oslib::wakeCursor(published);
+		}
 	}
 
 	void waitForWork(u32 next)
@@ -185,8 +232,11 @@ private:
 				return;
 		}
 		notifiedAt.store(0, std::memory_order_relaxed);
-		parked.store(true, std::memory_order_release);
-		const bool slept = waitForAicaCursor(published, next);
+		parked.store(true, std::memory_order_relaxed);
+		// Pairs with the fence in publish(): either the producer sees parked
+		// and wakes us, or the futex sees the new published value.
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		const bool slept = oslib::waitForCursor(published, next);
 		parked.store(false, std::memory_order_release);
 		const u64 notification = notifiedAt.load(std::memory_order_relaxed);
 		if (slept && notification != 0)
@@ -245,7 +295,14 @@ private:
 			next = end;
 			finishedSamples.store(sampleIndex, std::memory_order_relaxed);
 			completed.store(next, std::memory_order_release);
-			wakeAicaCursor(completed);
+			if (!skipWake.load(std::memory_order_relaxed))
+				oslib::wakeCursor(completed);
+			else
+			{
+				std::atomic_thread_fence(std::memory_order_seq_cst);
+				if (joinParked.load(std::memory_order_relaxed))
+					oslib::wakeCursor(completed);
+			}
 		}
 	}
 
@@ -259,8 +316,10 @@ private:
 	u32 reusable = 0;
 	alignas(64) std::atomic<u32> published{0};
 	alignas(64) std::atomic<u32> completed{0};
-	std::atomic_bool stopping{false};
 	std::atomic_bool parked{false};
+	alignas(64) std::atomic_bool joinParked{false};
+	std::atomic_bool stopping{false};
+	std::atomic_bool skipWake{false};
 	std::atomic<u32> spinNs{0};
 	std::atomic<int> requestedNice{0};
 	std::atomic<int> appliedNice{0};

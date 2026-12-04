@@ -1,5 +1,12 @@
 #include "Renderer_if.h"
+#ifdef FLYCAST_A35_TA_WORKER
+#include "ta.h"
+#endif
 #include "spg.h"
+#include <chrono>
+#ifdef FLYCAST_A35_MALI
+#include "gpu_probe.h"
+#endif
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
 #include "cfg/option.h"
@@ -35,6 +42,42 @@ u32 fb_watch_addr_end;
 bool fb_dirty;
 
 static bool pend_rend;
+// The pending render targets the screen (no RTT, no emulated framebuffer).
+static bool pendRendScreen;
+// RENDER_DONE was raised without waiting for Renderer::Process.
+static bool renderWaitDeferred;
+static u64 renderDoneWaits;
+static u64 renderDoneWaitNs;
+static u64 renderDoneWaitFrames;
+
+static void waitRenderEnd()
+{
+	const auto start = std::chrono::steady_clock::now();
+	renderEnd.Wait();
+	const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - start).count();
+	// Only count real blocking (futex sleep), not the already-signalled case.
+	if (ns > 20000)
+	{
+		renderDoneWaits++;
+		renderDoneWaitNs += ns;
+	}
+	if (++renderDoneWaitFrames % 600 == 0)
+		NOTICE_LOG(PVR, "render_done_wait frames=%llu waits=%llu wait_ms=%llu deferred=%d",
+				(unsigned long long)renderDoneWaitFrames, (unsigned long long)renderDoneWaits,
+				(unsigned long long)(renderDoneWaitNs / 1000000), (int)config::DeferRenderDoneWait);
+}
+
+// With pvr.DeferRenderDoneWait the SH4 continues after RENDER_DONE while the
+// render thread is still parsing the TA context and reading textures from VRAM.
+// Settle that wait before the next frame is handed over.
+static void settleDeferredRenderWait()
+{
+	if (!renderWaitDeferred)
+		return;
+	renderWaitDeferred = false;
+	waitRenderEnd();
+}
 static bool rendererEnabled = true;
 
 static bool presented;
@@ -205,6 +248,11 @@ private:
 		taContext->rend.framebufferWidth = width;
 		taContext->rend.framebufferHeight = height;
 		bool renderToScreen = !taContext->rend.isRTT && !config::EmulateFramebuffer;
+#ifdef FLYCAST_A35_MALI
+		const u64 processStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
+		if (processStart != 0)
+			gpu_probe::rendererWork = {};
+#endif
 #ifdef LIBRETRO
 		if (renderToScreen)
 			retro_resize_renderer(taContext->rend.framebufferWidth, taContext->rend.framebufferHeight,
@@ -226,6 +274,9 @@ private:
 			// If rendering to texture or in full framebuffer emulation, continue locking until the frame is rendered
 			renderEnd.Set();
 		rend_allow_rollback();
+#ifdef FLYCAST_A35_MALI
+		const u64 drawStart = processStart != 0 ? gpu_probe::nowUs() : 0;
+#endif
 		{
 			FC_PROFILE_SCOPE_NAMED("Renderer::Render");
 			try {
@@ -238,6 +289,20 @@ private:
 			}
 		}
 
+#ifdef FLYCAST_A35_MALI
+		if (drawStart != 0)
+		{
+			const auto& frame = taContext->rend;
+			const auto& work = gpu_probe::rendererWork;
+			__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanFrame",
+					"parse_us=%llu draw_us=%llu rtt=%d emulated_fb=%d width=%d height=%d passes=%zu verts=%zu indices=%zu opaque=%zu punch=%zu trans=%zu descriptor_updates=%llu texture_uploads=%u rgba_uploads=%u texture_bytes=%llu texture_upload_us=%llu",
+					(unsigned long long)(drawStart - processStart), (unsigned long long)(gpu_probe::nowUs() - drawStart),
+					(int)frame.isRTT, (int)config::EmulateFramebuffer, width, height, frame.render_passes.size(),
+					frame.verts.size(), frame.idx.size(), frame.global_param_op.size(), frame.global_param_pt.size(),
+					frame.global_param_tr.size(), (unsigned long long)work.descriptorUpdates, work.textureUploads, work.rgbaUploads,
+					(unsigned long long)work.textureBytes, (unsigned long long)work.textureUploadUs);
+		}
+#endif
 		if (!renderToScreen)
 			renderEnd.Set();
 		else if (config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1)
@@ -485,6 +550,8 @@ void rend_reset()
 	FinishRender(DequeueRender());
 	render_called = false;
 	pend_rend = false;
+	pendRendScreen = false;
+	renderWaitDeferred = false;
 	FrameCount = 1;
 	fb_w_cur = 1;
 	pvrQueue.reset();
@@ -496,6 +563,14 @@ void rend_reset()
 
 void rend_start_render()
 {
+#ifdef FLYCAST_A35_MALI
+	if (config::MaliTiming)
+		++gpu_probe::emuFrames.requested;
+#endif
+#ifdef FLYCAST_A35_TA_WORKER
+	finishTaSubmission();
+#endif
+	settleDeferredRenderWait();
 	render_called = true;
 	pend_rend = false;
 
@@ -526,11 +601,21 @@ void rend_start_render()
 	scheduleRenderDone(ctx);
 
 	if (ctx == nullptr)
+	{
+#ifdef FLYCAST_A35_MALI
+		if (config::MaliTiming)
+			++gpu_probe::emuFrames.noContext;
+#endif
 		return;
+	}
 
 	FillBGP(ctx);
 
 	ctx->rend.isRTT = (FB_W_SOF1 & 0x1000000) != 0;
+#ifdef FLYCAST_A35_MALI
+	if (config::MaliTiming && ctx->rend.isRTT)
+		++gpu_probe::emuFrames.rtt;
+#endif
 	ctx->rend.fb_W_SOF1 = FB_W_SOF1;
 	ctx->rend.fb_W_CTRL.full = FB_W_CTRL.full;
 
@@ -569,6 +654,7 @@ void rend_start_render()
 	{
 		palette_update();
 		pend_rend = true;
+		pendRendScreen = !ctx->rend.isRTT && !config::EmulateFramebuffer;
 		pvrQueue.enqueue(PvrMessageQueue::Render);
 		if (!config::DelayFrameSwapping && !ctx->rend.isRTT && !config::EmulateFramebuffer)
 			pvrQueue.enqueue(PvrMessageQueue::Present);
@@ -590,7 +676,13 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_RENDER_DONE_vd);
 	}
 	if (pend_rend && config::ThreadedRendering)
-		renderEnd.Wait();
+	{
+		// RTT and emulated framebuffers write VRAM that the game reads next: keep the join.
+		if (config::DeferRenderDoneWait && pendRendScreen && !ggpo::active())
+			renderWaitDeferred = true;
+		else
+			waitRenderEnd();
+	}
 
 	return 0;
 }

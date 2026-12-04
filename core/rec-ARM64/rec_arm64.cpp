@@ -44,12 +44,20 @@ using namespace vixl::aarch64;
 #include "hw/mem/addrspace.h"
 #include "oslib/virtmem.h"
 #include "emulator.h"
+#ifdef FLYCAST_A35_FIGHT_JIT
+#include "cfg/option.h"
+#endif
 
 struct DynaRBI : RuntimeBlockInfo
 {
 	DynaRBI(Sh4Context& sh4ctx, Sh4CodeBuffer& codeBuffer)
 	: sh4ctx(sh4ctx), codeBuffer(codeBuffer) {}
 	u32 Relink() override;
+#ifdef FLYCAST_A35_FIGHT_JIT
+	Condition exitFlags = al;
+	bool dynamicLink = false;
+	bool inlineDispatch = false;
+#endif
 
 private:
 	Sh4Context& sh4ctx;
@@ -76,6 +84,28 @@ static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
 
 #ifdef FLYCAST_A35
+enum AuditPass { PreloadLiveIns = 1, ColdScheduler = 2, InlineDispatch = 4, SimpleCodegen = 8 };
+
+static bool useAuditJit(AuditPass pass)
+{
+#ifdef FLYCAST_A35_FIGHT_JIT
+	return (config::Sh4AuditJit.get() & pass) != 0;
+#else
+	return false;
+#endif
+}
+
+#ifndef STRICT_MODE
+static bool useFastVector()
+{
+#ifdef FLYCAST_A35_FIGHT_JIT
+	return config::Sh4FastVector && settings.content.gameId == "RDC-0140";
+#else
+	return false;
+#endif
+}
+#endif
+
 static DynaCode *fastBlockDispatch;
 static DynaCode *slowReads[4];
 static DynaCode *slowWrites[4];
@@ -84,6 +114,8 @@ static DynaCode *slowWrites[4];
 #ifdef FLYCAST_A35_FIGHT_JIT
 static DynaCode *slowReadToGpr[3][7];
 static DynaCode *slowReadToFpr[8];
+static DynaCode *slowReadToFprPair[8];
+static DynaCode *writeStoreQueueFromFpr[8];
 #endif
 
 #ifdef FLYCAST_A35_JIT_MAP
@@ -225,6 +257,18 @@ public:
 		((*this).*arm_op)(regalloc.MapVRegister(op->rd), reg1, reg2);
 	}
 
+	// Integer source operand: the allocated host register, or the
+	// immediate materialised in the given scratch register.
+	Register intOperand(const shil_param& param, const Register& scratch)
+	{
+		if (param.is_imm())
+		{
+			Mov(scratch, param.imm_value());
+			return scratch;
+		}
+		return regalloc.MapRegister(param);
+	}
+
 	const Register& GenMemAddr(const shil_opcode& op, const Register* raddr = NULL)
 	{
 		const Register* ret_reg = raddr == NULL ? &w0 : raddr;
@@ -277,6 +321,47 @@ public:
 		return *ret_reg;
 	}
 
+#if defined(FLYCAST_A35) && !defined(STRICT_MODE)
+	bool gatherVector(const shil_param& param, const VRegister& result)
+	{
+		std::array<VRegister, 4> lanes{NoVReg, NoVReg, NoVReg, NoVReg};
+		unsigned cached = 0;
+		for (unsigned i = 0; i < lanes.size(); ++i)
+		{
+			eFReg host;
+			if (regalloc.cachedFloat(static_cast<Sh4RegType>(param._reg + i), param.version[i], host))
+			{
+				lanes[i] = VRegister(host, 32);
+				++cached;
+			}
+		}
+		if (cached < 2)
+			return false;
+
+		unsigned first = 1;
+		if (!lanes[0].IsValid() && !lanes[1].IsValid())
+		{
+			Ldr(result.D(), sh4_context_mem_operand(param._reg));
+			first = 2;
+		}
+		else if (lanes[0].IsValid())
+			Fmov(result.S(), lanes[0]);
+		else
+			Ldr(result.S(), sh4_context_mem_operand(param._reg));
+
+		for (unsigned i = first; i < lanes.size(); ++i)
+		{
+			if (!lanes[i].IsValid())
+			{
+				Ldr(s2, sh4_context_mem_operand(static_cast<Sh4RegType>(param._reg + i)));
+				lanes[i] = s2;
+			}
+			Ins(result.V4S(), i, lanes[i].V4S(), 0);
+		}
+		return true;
+	}
+#endif
+
 	void compileBlock(RuntimeBlockInfo* block, bool force_checks, bool optimise)
 	{
 		//printf("REC-ARM64 compiling %08x\n", block->addr);
@@ -292,25 +377,93 @@ public:
 		if (!usesCycleRegister())
 			LoadCycleCounter(w1);
 		Label cycles_remaining;
-		Tbz(cycles, 31, &cycles_remaining);
-		Mov(w0, block->vaddr);
-		if (usesCycleRegister())
-			Mov(w1, cycles);
-		GenCall(arm64_intc_sched);
-		Mov(cycles, w0);
+#ifdef FLYCAST_A35
+		// Keep the common path free of taken branches: the scheduler call is
+		// placed after the block's exit code. tbnz reaches 32 KB, so long
+		// blocks use a compare and b.lt instead.
+		Label cycles_exhausted;
+		const bool coldSchedulerCall = useAuditJit(ColdScheduler) && !mmu_enabled();
+		if (coldSchedulerCall)
+		{
+			if (block->oplist.size() <= 100)
+				Tbnz(cycles, 31, &cycles_exhausted);
+			else
+			{
+				Cmp(cycles, 0);
+				B(&cycles_exhausted, lt);
+			}
+		}
+		else
+#endif
+		{
+			Tbz(cycles, 31, &cycles_remaining);
+			Mov(w0, block->vaddr);
+			if (usesCycleRegister())
+				Mov(w1, cycles);
+			GenCall(arm64_intc_sched);
+			Mov(cycles, w0);
+		}
 		Bind(&cycles_remaining);
 
 		Sub(cycles, cycles, block->guest_cycles);
 		if (!usesCycleRegister())
 			StoreCycleCounter(w1);
+#ifdef FLYCAST_A35
+		// Issue the block's first guest register loads back to back so the
+		// in-order pipeline overlaps their latency.
+		if (optimise && useAuditJit(PreloadLiveIns))
+			regalloc.PreloadLiveIns(8, 2, 2);
+#endif
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+		const bool keepBranchState = config::Sh4BranchState && !mmu_enabled();
+		auto& armBlock = *static_cast<DynaRBI *>(block);
+		armBlock.dynamicLink = config::Sh4DynamicLink && !mmu_enabled();
+		armBlock.inlineDispatch = useAuditJit(InlineDispatch) && !mmu_enabled();
+		// In a non-delayed conditional block the final comparison can feed
+		// the exit directly. The allocator still writes the architectural T bit.
+		if (keepBranchState && BET_GET_CLS(block->BlockType) == BET_CLS_COND
+				&& !block->has_jcond && !block->oplist.empty())
+		{
+			const shil_opcode& last = block->oplist.back();
+			if (last.rd.is_reg() && last.rd._reg == reg_sr_T)
+			{
+				static const Condition conditions[] = { eq, eq, ge, gt, hs, hi };
+				auto& flags = armBlock.exitFlags;
+				if (last.op >= shop_test && last.op <= shop_setab)
+					flags = conditions[last.op - shop_test];
+				else if (last.op == shop_fsetgt || last.op == shop_fseteq)
+					flags = last.op == shop_fsetgt ? gt : eq;
+			}
+		}
+#endif
 		for (size_t i = 0; i < block->oplist.size(); i++)
 		{
 			shil_opcode& op  = block->oplist[i];
 #ifdef FLYCAST_A35_JIT_MAP
 			op.host_offs = GetBuffer()->GetCursorOffset();
 #endif
+#if defined(FLYCAST_A35) && !defined(STRICT_MODE)
+			bool vectorInput0 = false;
+			bool vectorInput1 = false;
+#ifdef FLYCAST_A35_FIGHT_JIT
+			if (config::Sh4VectorLanes && !mmu_enabled())
+			{
+				// Wide destinations flush their scalar mappings at OpBegin, so
+				// gather any live inputs while those mappings are still valid.
+				if (op.op == shop_fipr || op.op == shop_ftrv)
+					vectorInput0 = gatherVector(op.rs1, v0);
+				if (op.op == shop_fipr && op.rs1._reg != op.rs2._reg)
+					vectorInput1 = gatherVector(op.rs2, v1);
+			}
+#endif
+#endif
+#ifdef FLYCAST_A35_FIGHT_JIT
+			const bool writeBranchRegister = keepBranchState && (op.op == shop_jcond || op.op == shop_jdyn);
+			regalloc.OpBegin(&op, i, !writeBranchRegister);
+#else
 			regalloc.OpBegin(&op, i);
+#endif
 
 			switch (op.op)
 			{
@@ -340,6 +493,16 @@ public:
 			case shop_jcond:
 			case shop_jdyn:
 				{
+#ifdef FLYCAST_A35_FIGHT_JIT
+					if (writeBranchRegister)
+					{
+						if (op.rs2.is_imm())
+							Add(w29, regalloc.MapRegister(op.rs1), op.rs2._imm);
+						else
+							Mov(w29, regalloc.MapRegister(op.rs1));
+						break;
+					}
+#endif
 					const Register rd = regalloc.MapRegister(op.rd);
 					if (op.rs2.is_imm())
 						Add(rd, regalloc.MapRegister(op.rs1), op.rs2._imm);
@@ -638,6 +801,29 @@ public:
 					{
 						reg1 = regalloc.MapRegister(op.rs1);
 					}
+#ifdef FLYCAST_A35
+					if (useAuditJit(SimpleCodegen))
+					{
+						// Branch-free. A negative amount n gives a right shift by
+						// (~n & 31) + 1, which is 1..32: shift by 1, then by ~n & 31.
+						const Register rs2 = regalloc.MapRegister(op.rs2);
+						Lsl(w9, reg1, rs2);				// uses rs2 & 31
+						Mvn(w10, rs2);
+						if (op.op == shop_shld)
+						{
+							Lsr(w11, reg1, 1);
+							Lsr(w11, w11, w10);
+						}
+						else
+						{
+							Asr(w11, reg1, 1);
+							Asr(w11, w11, w10);
+						}
+						Tst(rs2, 0x80000000);
+						Csel(regalloc.MapRegister(op.rd), w11, w9, ne);
+						break;
+					}
+#endif
 					Label positive_shift, negative_shift, end;
 					const Register rs2 = regalloc.MapRegister(op.rs2);
 					Tbz(rs2, 31, &positive_shift);
@@ -809,6 +995,88 @@ public:
 				}
 				break;
 
+#ifdef FLYCAST_A35
+			// DIV0U/DIV0S followed by 32 DIV1/ROTCL pairs. The C helpers cost a
+			// call per division. udiv and sdiv return 0 for a zero divisor,
+			// which matches the helpers, so no branch is needed.
+			case shop_div32u:
+				{
+					if (!useAuditJit(SimpleCodegen))
+					{
+						shil_chf[op.op](&op);
+						break;
+					}
+					const Register r1 = intOperand(op.rs1, w9);
+					const Register r2 = intOperand(op.rs2, w10);
+					const Register r3 = intOperand(op.rs3, w11);
+					Mov(w12, r1);					// x12 = r3:r1
+					Bfi(x12, r3.X(), 32, 32);
+					Mov(w13, r2);					// zero-extended divisor
+					Udiv(x14, x12, x13);
+					Msub(x15, x14, x13, x12);		// remainder
+					Mov(regalloc.MapRegister(op.rd), w14);
+					Mov(regalloc.MapRegister(op.rd2), w15);
+				}
+				break;
+
+			case shop_div32s:
+				{
+					if (!useAuditJit(SimpleCodegen))
+					{
+						shil_chf[op.op](&op);
+						break;
+					}
+					const Register r1 = intOperand(op.rs1, w9);
+					const Register r2 = intOperand(op.rs2, w10);
+					const Register r3 = intOperand(op.rs3, w11);
+					Mov(w12, r1);					// x12 = r3:r1
+					Bfi(x12, r3.X(), 32, 32);
+					Cmp(x12, 0);					// 1's complement -> 2's complement
+					Cinc(x12, x12, lt);
+					Sxtw(x13, r2);
+					Sdiv(x14, x12, x13);			// quotient, low 32 bits used
+					Msub(w15, w14, w13, w12);		// remainder = dividend - quo * r2
+					// 2's complement -> 1's complement
+					Eor(w0, r3, r2);				// signs differ: quo--
+					Sub(w1, w14, 1);
+					Tst(w0, 0x80000000);
+					Csel(w14, w1, w14, ne);
+					And(w0, r3, r2);				// both negative: rem--
+					Sub(w1, w15, 1);
+					Tst(w0, 0x80000000);
+					Csel(w15, w1, w15, ne);
+					Mov(regalloc.MapRegister(op.rd), w14);
+					Mov(regalloc.MapRegister(op.rd2), w15);
+				}
+				break;
+
+			case shop_div32p2:
+				{
+					if (!useAuditJit(SimpleCodegen))
+					{
+						shil_chf[op.op](&op);
+						break;
+					}
+					const Register a = intOperand(op.rs1, w9);
+					const Register b = intOperand(op.rs2, w10);
+					const Register t = intOperand(op.rs3, w11);
+					// Positive quotient: T & 1 ? a : a - b
+					Sub(w12, a, b);
+					Tst(t, 1);
+					Csel(w12, a, w12, ne);
+					// Negative quotient: a' = b > 0 ? a - 1 : a, then T & 1 ? a' + b : a'
+					Sub(w13, a, 1);
+					Cmp(b, 0);
+					Csel(w13, w13, a, gt);
+					Add(w14, w13, b);
+					Tst(t, 1);
+					Csel(w13, w14, w13, ne);
+					Tst(t, 0x80000000);
+					Csel(regalloc.MapRegister(op.rd), w13, w12, ne);
+				}
+				break;
+#endif
+
 			case shop_pref:
 				{
 					Label not_sqw;
@@ -968,7 +1236,24 @@ public:
 			// The allocator flushes vector operands to the guest context.
 			case shop_fipr:
 			{
-				Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+				if (useFastVector())
+				{
+					if (!vectorInput0)
+						Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+					if (op.rs1._reg == op.rs2._reg)
+						Fmul(v0.V4S(), v0.V4S(), v0.V4S());
+					else
+					{
+						if (!vectorInput1)
+							Ldr(q1, sh4_context_mem_operand(op.rs2._reg));
+						Fmul(v0.V4S(), v0.V4S(), v1.V4S());
+					}
+					Faddp(v0.V4S(), v0.V4S(), v0.V4S());
+					Faddp(regalloc.MapVRegister(op.rd), v0.V2S());
+					break;
+				}
+				if (!vectorInput0)
+					Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
 				Fcvtl(v2.V2D(), v0.V2S());
 				Fcvtl2(v4.V2D(), v0.V4S());
 				if (op.rs1._reg == op.rs2._reg)
@@ -978,7 +1263,8 @@ public:
 				}
 				else
 				{
-					Ldr(q1, sh4_context_mem_operand(op.rs2._reg));
+					if (!vectorInput1)
+						Ldr(q1, sh4_context_mem_operand(op.rs2._reg));
 					Fcvtl(v3.V2D(), v1.V2S());
 					Fcvtl2(v5.V2D(), v1.V4S());
 					Fmul(v2.V2D(), v2.V2D(), v3.V2D());
@@ -994,7 +1280,22 @@ public:
 			}
 
 			case shop_ftrv:
-				Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+				if (useFastVector())
+				{
+					if (!vectorInput0)
+						Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+					Add(x9, x28, op.rs2.reg_offset());
+					Ldp(q1, q2, MemOperand(x9));
+					Ldp(q3, q4, MemOperand(x9, 32));
+					Fmul(v5.V4S(), v1.V4S(), s0, 0);
+					Fmla(v5.V4S(), v2.V4S(), s0, 1);
+					Fmla(v5.V4S(), v3.V4S(), s0, 2);
+					Fmla(v5.V4S(), v4.V4S(), s0, 3);
+					Str(q5, sh4_context_mem_operand(op.rd._reg));
+					break;
+				}
+				if (!vectorInput0)
+					Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
 				Add(x9, x28, op.rs2.reg_offset());
 				Ldp(q1, q2, MemOperand(x9));
 				Ldp(q3, q4, MemOperand(x9, 32));
@@ -1036,10 +1337,17 @@ public:
 					const VRegister& from = regalloc.MapVRegister(op.rs1);
 					const Register& to = regalloc.MapRegister(op.rd);
 					Fcvtzs(to, from);
-					Mov(w0, 0x7FFFFF80);
-					Cmp(to, w0);
-					Mov(w0, 0x7FFFFFFF);
-					Csel(to, w0, to, gt);
+#ifdef FLYCAST_A35
+					if (!useAuditJit(SimpleCodegen))
+#endif
+					{
+					// fcvtzs already saturates: every float above 2147483520.0f
+					// is >= 2^31 and converts to 0x7FFFFFFF.
+						Mov(w0, 0x7FFFFF80);
+						Cmp(to, w0);
+						Mov(w0, 0x7FFFFFFF);
+						Csel(to, w0, to, gt);
+					}
 					Fcmp(from, from);
 					Mov(w0, 0x80000000);
 					Csel(to, to, w0, vc);
@@ -1063,6 +1371,20 @@ public:
 		block->relink_data = 0;
 
 		RelinkBlock(block);
+#ifdef FLYCAST_A35
+		// The exit code above keeps the same size when relinked, so code
+		// placed after it is never overwritten.
+		if (coldSchedulerCall)
+		{
+			Bind(&cycles_exhausted);
+			Mov(w0, block->vaddr);
+			if (usesCycleRegister())
+				Mov(w1, cycles);
+			GenCall(arm64_intc_sched);
+			Mov(cycles, w0);
+			B(&cycles_remaining);
+		}
+#endif
 
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
@@ -1134,10 +1456,25 @@ public:
 			case CPT_ptr:
 				verify(prm.is_reg());
 				// push the ptr itself
+#ifdef FLYCAST_A35
+				// x28 holds the context: one add instead of a 64-bit immediate
+			if (useAuditJit(SimpleCodegen))
+			{
+				Add(*call_regs64[regused++], x28, prm.reg_offset());
+				break;
+			}
+#endif
 				Mov(*call_regs64[regused++], reinterpret_cast<uintptr_t>(prm.reg_ptr(sh4ctx)));
 				break;
 
 			case CPT_sh4ctx:
+#ifdef FLYCAST_A35
+			if (useAuditJit(SimpleCodegen))
+			{
+				Mov(*call_regs64[regused++], x28);
+				break;
+			}
+#endif
 				Mov(*call_regs64[regused++], reinterpret_cast<uintptr_t>(&sh4ctx));
 				break;
 
@@ -1253,19 +1590,46 @@ public:
 
 #ifdef FLYCAST_A35
 	void RewriteCompactMemoryAccess(bool read, u32 size, bool storeQueue, unsigned addressRegister,
-			unsigned resultRegister, bool floatResult)
+			unsigned operandRegister, bool floatOperand)
 	{
 		// The faulting instruction and its address mask give us two slots.
 		const u32 index = 31 - __builtin_clz(size);
 		auto *target = read ? slowReads[index] : slowWrites[index];
 #ifdef FLYCAST_A35_FIGHT_JIT
-		if (read && floatResult)
-			target = slowReadToFpr[resultRegister - 8];
-		else if (read && resultRegister != 0)
-			target = slowReadToGpr[index][resultRegister - 19];
+		if (!read && floatOperand)
+		{
+			if (storeQueue)
+			{
+				verify(writeStoreQueueFromFpr[operandRegister - 8] != nullptr);
+				GenCall(writeStoreQueueFromFpr[operandRegister - 8]);
+				Nop();
+			}
+			else
+			{
+				Fmov(x1, VRegister(operandRegister, 64));
+				GenCall(slowWrites[index]);
+			}
+			return;
+		}
+		if (read && floatOperand)
+			target = size == 8 ? slowReadToFprPair[operandRegister - 8] : slowReadToFpr[operandRegister - 8];
+		else if (read && operandRegister != 0)
+			target = slowReadToGpr[index][operandRegister - 19];
 #endif
 		if (storeQueue)
 			target = size == 4 ? writeStoreQueue32 : writeStoreQueue64;
+		verify(target != nullptr);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (!read && operandRegister != 1)
+		{
+			// Store emitted from an allocated register: the handlers take
+			// the value in w1. The address is still in w0 for writes.
+			verify(addressRegister == 0);
+			Mov(w1, Register(operandRegister, 32));
+			GenCall(target);
+			return;
+		}
+#endif
 		if (addressRegister == 0)
 		{
 			GenCall(target);
@@ -1337,23 +1701,34 @@ public:
 #ifdef FLYCAST_A35
 			// A delayed branch already saved T in w29 before its delay slot.
 			const Register& condition = block->has_jcond ? w29 : w11;
-			if (!block->has_jcond)
+#ifdef FLYCAST_A35_FIGHT_JIT
+			const Condition exitFlags = static_cast<DynaRBI *>(block)->exitFlags;
+#else
+			const Condition exitFlags = al;
+#endif
+			if (!block->has_jcond && exitFlags == al)
 				Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
+			const auto branchOnT = [&](Label& label, bool whenSet) {
+				if (exitFlags != al)
+					B(&label, whenSet ? exitFlags : InvertCondition(exitFlags));
+				else if (whenSet)
+					Tbnz(condition, 0, &label);
+				else
+					Tbz(condition, 0, &label);
+			};
 #if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
 			if (block->pBranchBlock != nullptr && block->pNextBlock != nullptr)
 			{
 				const ptrdiff_t from = GetBuffer()->GetCursorOffset();
 				const ptrdiff_t to = reinterpret_cast<const u8 *>(block->pBranchBlock->code)
 						- GetBuffer()->GetStartAddress<const u8 *>();
-				if (to - from >= -32768 && to - from < 32768)
+				const ptrdiff_t range = exitFlags == al ? 32768 : 1024 * 1024;
+				if (to - from >= -range && to - from < range)
 				{
 					auto *start = GetCursorAddress<Instruction *>();
 					Label target;
 					BindToOffset(&target, to);
-					if ((block->BlockType & 1) != 0)
-						Tbnz(condition, 0, &target);
-					else
-						Tbz(condition, 0, &target);
+					branchOnT(target, (block->BlockType & 1) != 0);
 					GenBranch((DynaCode *)block->pNextBlock->code);
 					// Keep the full patch site available if a successor is invalidated.
 					EnsureCodeSize(start, 9);
@@ -1361,10 +1736,7 @@ public:
 				}
 			}
 #endif
-			if ((block->BlockType & 1) != 0)
-				Tbz(condition, 0, &branch_not_taken);
-			else
-				Tbnz(condition, 0, &branch_not_taken);
+			branchOnT(branch_not_taken, (block->BlockType & 1) == 0);
 #else
 			if (block->has_jcond)
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
@@ -1438,12 +1810,57 @@ public:
 		case BET_DynamicJump:
 		case BET_DynamicCall:
 		case BET_DynamicRet:
-			// next_pc = *jdyn;
-
-			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
+			if (static_cast<DynaRBI *>(block)->dynamicLink)
+			{
+				const bool perSite = static_cast<DynaRBI *>(block)->inlineDispatch;
+				auto *start = GetCursorAddress<Instruction *>();
+				if (sh4ctx.CpuRunning && block->relink_data == 0)
+				{
+					if (block->pBranchBlock != nullptr)
+					{
+						Label miss;
+						Mov(w0, block->pBranchBlock->vaddr);
+						Cmp(w29, w0);
+						B(&miss, ne);
+						GenBranch((DynaCode *)block->pBranchBlock->code);
+						Bind(&miss);
+					}
+					GenCall(linkBlockGenericStub);
+				}
+				else if (sh4ctx.CpuRunning && perSite)
+					GenInlineDispatch();
+				else
+				{
+					Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+					GenBranch(sh4ctx.CpuRunning ? fastBlockDispatch : arm64_no_update);
+				}
+				// Leave room for a guarded target after the first visit, or for
+				// the inline dispatch once the site is polymorphic.
+				EnsureCodeSize(start, perSite ? dynamicExitSize : 6);
+				break;
+			}
+#endif
 #ifdef FLYCAST_A35
+#ifdef FLYCAST_A35_FIGHT_JIT
+			if (static_cast<DynaRBI *>(block)->inlineDispatch)
+			{
+				auto *start = GetCursorAddress<Instruction *>();
+				if (sh4ctx.CpuRunning)
+					GenInlineDispatch();
+				else
+				{
+					Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+					GenBranch(arm64_no_update);
+				}
+				EnsureCodeSize(start, dynamicExitSize);
+				break;
+			}
+#endif
+			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
 			GenBranch(!mmu_enabled() && sh4ctx.CpuRunning ? fastBlockDispatch : arm64_no_update);
 #else
+			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
 			if (!mmu_enabled() && sh4ctx.CpuRunning)
 			{
 				ptrdiff_t start = GetBuffer()->GetCursorOffset();
@@ -1490,6 +1907,23 @@ public:
 
 		return GetBuffer()->GetCursorOffset() - start_offset;
 	}
+
+#ifdef FLYCAST_A35
+	// Every dynamic exit gets its own indirect branch. A single shared
+	// dispatch branch gives the predictor one target for all guest exits.
+	void GenInlineDispatch()
+	{
+		Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+		Sub(x2, x28, offsetof(Sh4RCB, cntx));
+		if (RAM_SIZE == 32_MB)
+			Ubfx(w1, w29, 1, 24);
+		else
+			Ubfx(w1, w29, 1, 23);
+		Ldr(x0, MemOperand(x2, x1, LSL, 3));
+		Br(x0);
+	}
+	static constexpr int dynamicExitSize = 8;
+#endif
 
 	void Finalize(bool rewrite = false)
 	{
@@ -1838,7 +2272,7 @@ public:
 				if (gpr.IsValid())
 					Mov(gpr, w0);
 				if (fpr.IsValid())
-					Fmov(fpr, w0);
+					Fmov(fpr, fpr.Is64Bits() ? x0 : w0);
 				Ldr(lr, MemOperand(sp, callLinkOffset));
 				Ret();
 			}
@@ -1867,7 +2301,26 @@ public:
 				slowReadToGpr[2][i] = memoryStub(addrspace::read32, 0, result);
 			}
 			for (unsigned i = 0; i < 8; ++i)
+			{
 				slowReadToFpr[i] = memoryStub(addrspace::read32, 0, vixl::aarch64::NoReg, VRegister(8 + i, 32));
+				// Generate unconditionally: blocks read the options at compile time,
+				// which may be later than this stub table was built.
+				slowReadToFprPair[i] = memoryStub(addrspace::read64, 0, vixl::aarch64::NoReg, VRegister(8 + i, 64));
+				{
+					const VRegister value(8 + i, 64);
+					Label notStoreQueue;
+					writeStoreQueueFromFpr[i] = GetCursorAddress<DynaCode *>();
+					Lsr(x7, x0, 26);
+					Cmp(x7, 0x38);
+					B(&notStoreQueue, ne);
+					And(x0, x0, 0x3f);
+					Str(value, MemOperand(x28, x0));
+					Ret();
+					Bind(&notStoreQueue);
+					Fmov(x1, value);
+					GenBranch(slowWrites[3]);
+				}
+			}
 		}
 #endif
 #endif
@@ -2033,6 +2486,14 @@ private:
 			if (usesCycleRegister() && op.size == 4 && regalloc.IsAllocf(op.rd))
 			{
 				GenReadMemoryFast(op, opid, address.X(), w0, regalloc.MapVRegister(op.rd));
+				return;
+			}
+			if (usesCycleRegister() && config::Sh4PairedFloatLoad && op.size == 8 && regalloc.IsAllocf(op.rd))
+			{
+				const VRegister low = regalloc.MapVRegister(op.rd, 0);
+				const VRegister high = regalloc.MapVRegister(op.rd, 1);
+				GenReadMemoryFast(op, opid, address.X(), w0, low.D());
+				Dup(high, low.V2S(), 1);
 				return;
 			}
 #endif
@@ -2211,7 +2672,10 @@ private:
 			break;
 
 		case 8:
-			Ldr(x0, address);
+			if (floatResult.IsValid())
+				Ldr(floatResult, address);
+			else
+				Ldr(x0, address);
 			break;
 		}
 		if (!address.GetBaseRegister().Is(x27))
@@ -2228,6 +2692,26 @@ private:
 		GenMemAddr(op, &w0);
 		genMmuLookup(op, 1);
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (usesCycleRegister() && config::Sh4PairedFloatStore && optimise && addrspace::virtmemEnabled()
+				&& op.size == 8 && regalloc.IsAllocf(op.rs2))
+		{
+			const VRegister low = regalloc.MapVRegister(op.rs2, 0);
+			Ins(low.V2S(), 1, regalloc.MapVRegister(op.rs2, 1).V2S(), 0);
+			GenWriteMemoryFast(op, opid, low.D());
+			return;
+		}
+#endif
+#ifdef FLYCAST_A35_FIGHT_JIT
+		// Store straight from the allocated register. The fault rewrite
+		// moves it to w1 before calling the slow handler.
+		if (useAuditJit(SimpleCodegen) && usesCycleRegister() && optimise && addrspace::virtmemEnabled()
+				&& op.size <= 4 && regalloc.IsAllocg(op.rs2))
+		{
+			GenWriteMemoryFast(op, opid, NoVReg, regalloc.MapRegister(op.rs2));
+			return;
+		}
+#endif
 		if (op.size != 8)
 			shil_param_to_host_reg(op.rs2, w1);
 		else
@@ -2326,7 +2810,8 @@ private:
 		return true;
 	}
 
-	bool GenWriteMemoryFast(const shil_opcode& op, size_t opid)
+	bool GenWriteMemoryFast(const shil_opcode& op, size_t opid, const VRegister& floatValue = NoVReg,
+			const Register& value = w1)
 	{
 		// Direct memory access. Need to handle SIGSEGV and rewrite block as needed. See rewrite()
 		if (!addrspace::virtmemEnabled())
@@ -2339,19 +2824,22 @@ private:
 		switch(op.size)
 		{
 		case 1:
-			Strb(w1, address);
+			Strb(value, address);
 			break;
 
 		case 2:
-			Strh(w1, address);
+			Strh(value, address);
 			break;
 
 		case 4:
-			Str(w1, address);
+			Str(value, address);
 			break;
 
 		case 8:
-			Str(x1, address);
+			if (floatValue.IsValid())
+				Str(floatValue, address);
+			else
+				Str(x1, address);
 			break;
 		}
 		if (!address.GetBaseRegister().Is(x27))
@@ -2698,13 +3186,14 @@ public:
 				break;
 			}
 		}
-		const bool floatLoad = masked == 0xBC606800;
+		const bool floatLoad = masked == 0xBC606800 || masked == 0xFC606800;
+		const bool floatStore = masked == 0xFC206800;
 #ifdef FLYCAST_A35_FIGHT_JIT
-		if (floatLoad)
+		if (floatLoad || floatStore)
 		{
 			found = true;
-			is_read = true;
-			size = 4;
+			is_read = floatLoad;
+			size = masked == 0xBC606800 ? 4 : 8;
 		}
 #endif
 		verify(found);
@@ -2727,7 +3216,7 @@ public:
 		{
 			const unsigned addressRegister = is_read ? reinterpret_cast<const Instruction *>(code_rewrite)->GetRn() : 0;
 			const unsigned resultRegister = reinterpret_cast<const Instruction *>(code_ptr)->GetRt();
-			assembler->RewriteCompactMemoryAccess(is_read, size, storeQueue, addressRegister, resultRegister, floatLoad);
+			assembler->RewriteCompactMemoryAccess(is_read, size, storeQueue, addressRegister, resultRegister, floatLoad || floatStore);
 		}
 		else
 #endif

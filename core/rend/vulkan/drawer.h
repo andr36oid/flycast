@@ -269,6 +269,7 @@ private:
 	void UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms);
 
 	int imageIndex = 0;
+	vk::Pipeline boundPipeline;	// skip rebinding the same pipeline for consecutive polygons
 	struct {
 		vk::DeviceSize indexOffset = 0;
 		vk::DeviceSize modVolOffset = 0;

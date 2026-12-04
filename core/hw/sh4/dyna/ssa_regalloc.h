@@ -52,7 +52,7 @@ public:
 			host_fregs.push_back(*regsf_avail++);
 	}
 
-	void OpBegin(shil_opcode* op, int opid)
+	void OpBegin(shil_opcode* op, int opid, bool allocateFirstResult = true)
 	{
 		opnum = opid;
 		if (op->op == shop_ifb)
@@ -118,10 +118,33 @@ public:
 					FlushReg((Sh4RegType)(op->rd2._reg + i), true);
 				}
 			}
-			AllocDestReg(op->rd);
+			if (allocateFirstResult)
+				AllocDestReg(op->rd);
 			AllocDestReg(op->rd2);
 		}
 		ssa_printf("%08x  %s gregs %zd fregs %zd", block->vaddr + op->guest_offs, op->dissasm().c_str(), host_gregs.size(), host_fregs.size());
+	}
+
+	// Load guest registers that the first ops of the block read before
+	// writing, all at once. An in-order core stalls when a load result is
+	// used by the next instruction. Issued together, the loads overlap.
+	// The scan stops at the first op that may touch guest state behind the
+	// allocator's back, so every register loaded here would have been
+	// allocated at the same point by the normal path.
+	void PreloadLiveIns(u32 maxOps, u32 keepFreeGregs, u32 keepFreeFregs)
+	{
+		if (block == nullptr || mmu_enabled())
+			return;
+		const u32 count = std::min<u32>(maxOps, (u32)block->oplist.size());
+		for (u32 i = 0; i < count; i++)
+		{
+			shil_opcode* op = &block->oplist[i];
+			if (!IsPreloadSafeOp(op->op) || IsVectorOp(op))
+				break;
+			PreloadLiveIn(op->rs1, keepFreeGregs, keepFreeFregs);
+			PreloadLiveIn(op->rs2, keepFreeGregs, keepFreeFregs);
+			PreloadLiveIn(op->rs3, keepFreeGregs, keepFreeFregs);
+		}
 	}
 
 	void OpEnd(shil_opcode* op)
@@ -228,6 +251,15 @@ public:
 		return mapf((Sh4RegType)(prm._reg + index));
 	}
 
+	bool cachedFloat(Sh4RegType reg, u16 version, nregf_t& host) const
+	{
+		const auto cached = reg_alloced.find(reg);
+		if (!IsFloat(reg) || cached == reg_alloced.end() || cached->second.version != version)
+			return false;
+		host = static_cast<nregf_t>(cached->second.host_reg);
+		return true;
+	}
+
 	bool reg_used(nreg_t host_reg)
 	{
 		for (auto const& reg : reg_alloced)
@@ -270,7 +302,7 @@ private:
 	};
 	static constexpr u32 MaxVecSize = AllocVec2 ? 2 : 1;
 
-	bool IsFloat(Sh4RegType reg)
+	static bool IsFloat(Sh4RegType reg)
 	{
 		return reg >= reg_fr_0 && reg <= reg_xf_15;
 	}
@@ -562,6 +594,56 @@ private:
 				host_gregs.push_front((nreg_t)host_reg);
 			pending_flushes.push_back(spilled_reg);
 		}
+	}
+
+	static bool IsPreloadSafeOp(shilop op)
+	{
+		switch (op)
+		{
+		case shop_mov32: case shop_mov64:
+		case shop_jdyn: case shop_jcond:
+		case shop_readm: case shop_writem:
+		case shop_and: case shop_or: case shop_xor: case shop_not:
+		case shop_add: case shop_sub: case shop_neg:
+		case shop_shl: case shop_shr: case shop_sar: case shop_ror:
+		case shop_adc: case shop_sbc: case shop_negc:
+		case shop_rocl: case shop_rocr: case shop_swaplb: case shop_xtrct:
+		case shop_ext_s8: case shop_ext_s16:
+		case shop_mul_u16: case shop_mul_s16: case shop_mul_i32:
+		case shop_mul_u64: case shop_mul_s64:
+		case shop_test: case shop_seteq: case shop_setge: case shop_setgt:
+		case shop_setae: case shop_setab:
+		case shop_fadd: case shop_fsub: case shop_fmul: case shop_fdiv:
+		case shop_fabs: case shop_fneg: case shop_fmac:
+		case shop_fsetgt: case shop_fseteq:
+		case shop_cvt_f2i_t: case shop_cvt_i2f_n: case shop_cvt_i2f_z:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	void PreloadLiveIn(const shil_param& param, u32 keepFreeGregs, u32 keepFreeFregs)
+	{
+		if (!param.is_reg() || param.count() > MaxVecSize)
+			return;
+		for (u32 i = 0; i < param.count(); i++)
+		{
+			Sh4RegType reg = (Sh4RegType)(param._reg + i);
+			// Version 0 is the value the block was entered with.
+			if (param.version[i] != 0 || reg == reg_sr_status || reg == reg_fpscr || reg == reg_old_fpscr)
+				return;
+			if (reg_alloced.find(reg) != reg_alloced.end())
+				return;
+		}
+		if (param.is_r32i())
+		{
+			if (host_gregs.size() < param.count() + keepFreeGregs)
+				return;
+		}
+		else if (host_fregs.size() < param.count() + keepFreeFregs)
+			return;
+		AllocSourceReg(param);
 	}
 
 	bool IsVectorOp(shil_opcode* op)

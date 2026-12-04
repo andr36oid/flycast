@@ -1,4 +1,7 @@
 #include "spg.h"
+#ifdef FLYCAST_A35_MALI
+#include "gpu_probe.h"
+#endif
 #include "hw/holly/holly_intc.h"
 #include "hw/holly/sb.h"
 #include "hw/sh4/sh4_sched.h"
@@ -6,6 +9,9 @@
 #include "serialize.h"
 #include "network/ggpo.h"
 #include "hw/pvr/Renderer_if.h"
+#ifdef FLYCAST_A35_TA_WORKER
+#include "ta.h"
+#endif
 #include "stdclass.h"
 #include <array>
 
@@ -197,6 +203,13 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 #endif
 #if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
 					aica::logSyncPoints();
+#endif
+#ifdef FLYCAST_A35_TA_WORKER
+					logTaSubmission();
+#endif
+#ifdef FLYCAST_A35_MALI
+					if (config::MaliTiming)
+						gpu_probe::logEmu();
 #endif
 #ifdef FLYCAST_A35_JIT_MAP
 					const std::string request = get_writable_data_path("jit-map-request");

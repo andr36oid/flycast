@@ -9,6 +9,11 @@ constexpr u32 SZ64 = 2;
 struct TA_context;
 
 void ta_vtx_ListInit(bool continuation);
+#ifdef FLYCAST_A35_TA_WORKER
+void finishTaSubmission();
+void stopTaSubmission();
+void logTaSubmission();
+#endif
 void ta_vtx_SoftReset();
 
 void DYNACALL ta_vtx_data32(const SQBuffer *data);

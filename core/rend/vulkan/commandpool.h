@@ -33,6 +33,10 @@ public:
 	void EndFrame();
 	void EndFrameAndWait();
 	vk::CommandBuffer Allocate(bool submitLast = false);
+#ifdef FLYCAST_A35_MALI
+	void StartGpuTimer(vk::CommandBuffer buffer, const char *pass);
+	void StopGpuTimer(vk::CommandBuffer buffer);
+#endif
 
 	int GetIndex() const {
 		return index;
@@ -54,4 +58,10 @@ private:
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;
 	bool frameStarted = false;
 	vk::Device device{};
+#ifdef FLYCAST_A35_MALI
+	vk::UniqueQueryPool gpuQueries;
+	std::vector<const char *> pendingGpuPass;
+	u64 gpuTimestampMask = 0;
+	float gpuNanosecondsPerTick = 0;
+#endif
 };

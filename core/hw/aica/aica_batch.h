@@ -2,28 +2,15 @@
 
 #include "types.h"
 #include "oslib/oslib.h"
+#include "oslib/worker_futex.h"
 
 #include <array>
 #include <atomic>
 #include <exception>
 #include <thread>
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 namespace aica
 {
-
-inline bool waitForAicaCursor(std::atomic<u32>& cursor, u32 previous)
-{
-	static_assert(sizeof(std::atomic<u32>) == sizeof(u32) && std::atomic<u32>::is_always_lock_free);
-	return syscall(SYS_futex, &cursor, FUTEX_WAIT_PRIVATE, previous, nullptr, nullptr, 0) == 0;
-}
-
-inline void wakeAicaCursor(std::atomic<u32>& cursor)
-{
-	syscall(SYS_futex, &cursor, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-}
 
 // There is one producer, the SH4 scheduler, and one consumer. A full ring
 // leaves the sample count with the producer until the next publication.
@@ -40,7 +27,7 @@ public:
 				return;
 			if (next == end)
 			{
-				waitForAicaCursor(published, end);
+				oslib::waitForCursor(published, end);
 				continue;
 			}
 			if (!failure)
@@ -52,7 +39,7 @@ public:
 				}
 			}
 			completed.store(++next, std::memory_order_release);
-			wakeAicaCursor(completed);
+			oslib::wakeCursor(completed);
 		}
 	}) {}
 
@@ -61,7 +48,7 @@ public:
 		try { join(); } catch (...) { }
 		stopping.store(true, std::memory_order_relaxed);
 		published.fetch_add(1, std::memory_order_release);
-		wakeAicaCursor(published);
+		oslib::wakeCursor(published);
 		worker.join();
 	}
 
@@ -90,13 +77,13 @@ public:
 		while (pending != 0 && !publish(done))
 		{
 			blocked = true;
-			waitForAicaCursor(completed, done);
+			oslib::waitForCursor(completed, done);
 			done = completed.load(std::memory_order_acquire);
 		}
 		while ((done = completed.load(std::memory_order_acquire)) != tail)
 		{
 			blocked = true;
-			waitForAicaCursor(completed, done);
+			oslib::waitForCursor(completed, done);
 		}
 		blockedJoins += blocked;
 		if (failure)
@@ -125,7 +112,7 @@ private:
 		++postedBatches;
 		pending = 0;
 		published.store(++tail, std::memory_order_release);
-		wakeAicaCursor(published);
+		oslib::wakeCursor(published);
 		return true;
 	}
 

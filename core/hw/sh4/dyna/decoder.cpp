@@ -951,6 +951,45 @@ void dec_updateBlockCycles(RuntimeBlockInfo *block, u16 op)
 	block->guest_cycles += cycleCounter.countCycles(op);
 }
 
+#ifndef LIBRETRO
+// Short block that branches back to itself, reads memory, compares and stores
+// nothing: the game is polling a flag or register until an interrupt or
+// hardware event changes it. Charge more cycles per pass so the scheduler
+// reaches that event in fewer host iterations. Same idea as redream's
+// "cheap idle skip" (sh4_frontend.c, cycle_scale 8).
+static bool isIdleLoop(const RuntimeBlockInfo *b, bool& onlyRamReads)
+{
+	if (b->BlockType != BET_Cond_0 && b->BlockType != BET_Cond_1)
+		return false;
+	if (b->BranchBlock != b->vaddr || b->guest_opcodes > 8)
+		return false;
+	bool hasRead = false;
+	onlyRamReads = true;
+	for (const shil_opcode& op : b->oplist)
+	{
+		const auto writesGuestRegister = [](const shil_param& dest) {
+			return !dest.is_null() && dest._reg != reg_sr_T && dest._reg != reg_temp && dest._reg != reg_pc_dyn;
+		};
+		if (writesGuestRegister(op.rd) || writesGuestRegister(op.rd2))
+			return false;
+		switch (op.op)
+		{
+		case shop_readm:
+			hasRead = true;
+			onlyRamReads &= op.rs1.is_imm() && op.rs3.is_null() && IsOnRam(op.rs1._imm);
+			break;
+		case shop_writem:
+		case shop_ifb:
+		case shop_pref:
+			return false;
+		default:
+			break;
+		}
+	}
+	return hasRead;
+}
+#endif
+
 bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
 {
 	blk=rbi;
@@ -1061,6 +1100,16 @@ _end:
 
 	verify(blk->oplist.size() <= BLOCK_MAX_SH_OPS_HARD);
 	
+#ifndef LIBRETRO
+	bool onlyRamReads;
+	if (config::Sh4IdleSkip != 0 && !mmu_enabled() && isIdleLoop(blk, onlyRamReads))
+	{
+		NOTICE_LOG(DYNAREC, "SH4 poll loop at %08x, %d ops, constant RAM reads %d", blk->vaddr,
+				blk->guest_opcodes, (int)onlyRamReads);
+		if (config::Sh4IdleSkip == 2 && onlyRamReads)
+			blk->guest_cycles *= 8;
+	}
+#endif
 	blk->guest_cycles = std::round(blk->guest_cycles * 200.f / std::max(1.f, (float)config::Sh4Clock));
 
 	//make sure we don't use wayy-too-few cycles

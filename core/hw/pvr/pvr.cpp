@@ -21,6 +21,9 @@
 #include "pvr_regs.h"
 #include "Renderer_if.h"
 #include "ta_ctx.h"
+#ifdef FLYCAST_A35_TA_WORKER
+#include "ta.h"
+#endif
 #include "serialize.h"
 #include "pvr_mem.h"
 #include "elan.h"
@@ -37,6 +40,9 @@ namespace pvr
 
 void reset(bool hard)
 {
+#ifdef FLYCAST_A35_TA_WORKER
+	stopTaSubmission();
+#endif
 	Regs_Reset(hard);
 	spg_Reset(hard);
 	if (hard)
@@ -59,6 +65,9 @@ void init()
 
 void term()
 {
+#ifdef FLYCAST_A35_TA_WORKER
+	stopTaSubmission();
+#endif
 	tactx_Term();
 	spg_Term();
 	elan::term();
@@ -66,6 +75,9 @@ void term()
 
 void serialize(Serializer& ser)
 {
+#ifdef FLYCAST_A35_TA_WORKER
+	finishTaSubmission();
+#endif
 	YUV_serialize(ser);
 
 	ser << pvr_regs;
@@ -86,6 +98,9 @@ void serialize(Serializer& ser)
 
 void deserialize(Deserializer& deser)
 {
+#ifdef FLYCAST_A35_TA_WORKER
+	finishTaSubmission();
+#endif
 	YUV_deserialize(deser);
 
 	deser >> pvr_regs;

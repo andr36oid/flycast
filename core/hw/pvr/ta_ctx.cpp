@@ -1,5 +1,11 @@
 #include "ta_ctx.h"
+#ifdef FLYCAST_A35_TA_WORKER
+#include "ta.h"
+#endif
 #include "spg.h"
+#ifdef FLYCAST_A35_MALI
+#include "gpu_probe.h"
+#endif
 #include "cfg/option.h"
 #include "Renderer_if.h"
 #include "serialize.h"
@@ -33,6 +39,9 @@ void SetCurrentTARC(u32 addr)
 	}
 	else
 	{
+#ifdef FLYCAST_A35_TA_WORKER
+		finishTaSubmission();
+#endif
 		//Flush cache to context
 		verify(ta_ctx != 0);
 		ta_ctx->tad=ta_tad;
@@ -51,21 +60,47 @@ bool QueueRender(TA_context* ctx)
 	verify(ctx != 0);
 	
 	bool skipFrame = !rend_is_enabled();
+#ifdef FLYCAST_A35_MALI
+	if (config::MaliTiming && skipFrame)
+		++gpu_probe::emuFrames.disabled;
+#endif
 	if (!skipFrame)
 	{
 		RenderCount++;
 		if (RenderCount % (config::SkipFrame + 1) != 0)
+		{
 			skipFrame = true;
+#ifdef FLYCAST_A35_MALI
+			if (config::MaliTiming)
+				++gpu_probe::emuFrames.manualSkip;
+#endif
+		}
 		else if (config::ThreadedRendering && rqueue != nullptr
 				&& (config::AutoSkipFrame == 0 || (config::AutoSkipFrame == 1 && SH4FastEnough)))
 			// The previous render hasn't completed yet so we wait.
 			// If autoskipframe is enabled (normal level), we only do so if the CPU is running
 			// fast enough over the last frames
+		{
+#ifdef FLYCAST_A35_MALI
+			const u64 started = config::MaliTiming ? gpu_probe::nowUs() : 0;
+#endif
 			frame_finished.Wait();
+#ifdef FLYCAST_A35_MALI
+			if (started != 0)
+			{
+				++gpu_probe::emuFrames.waits;
+				gpu_probe::emuFrames.waitUs += gpu_probe::nowUs() - started;
+			}
+#endif
+		}
 	}
 
 	if (skipFrame || rqueue)
 	{
+#ifdef FLYCAST_A35_MALI
+		if (config::MaliTiming && !skipFrame)
+			++gpu_probe::emuFrames.busySkip;
+#endif
 		tactx_Recycle(ctx);
 		if (rend_is_enabled())
 			fskip++;
@@ -76,6 +111,10 @@ bool QueueRender(TA_context* ctx)
 	frame_finished.Reset();
 	verify(rqueue == nullptr);
 	rqueue = ctx;
+#ifdef FLYCAST_A35_MALI
+	if (config::MaliTiming)
+		++gpu_probe::emuFrames.queued;
+#endif
 
 
 	return true;

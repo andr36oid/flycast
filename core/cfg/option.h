@@ -352,6 +352,17 @@ using OptionString = Option<std::string>;
 extern Option<bool> DynarecEnabled;
 #ifndef LIBRETRO
 extern Option<int> Sh4Clock;
+extern Option<int, false> Sh4IdleSkip;
+#ifdef FLYCAST_A35_FIGHT_JIT
+extern Option<bool, false> Sh4DynamicLink;
+extern Option<bool, false> Sh4PairedFloatLoad;
+extern Option<bool, false> Sh4PairedFloatStore;
+extern Option<bool, false> Sh4Sq64Prefetch;
+extern Option<bool, false> Sh4BranchState;
+extern Option<int, false> Sh4AuditJit;
+extern Option<bool, false> Sh4FastVector;
+extern Option<bool, false> Sh4VectorLanes;
+#endif
 #endif
 
 // General
@@ -376,9 +387,16 @@ constexpr bool LimitFPS = true;
 extern Option<bool> DSPEnabled;
 #ifdef FLYCAST_A35
 extern Option<bool> StretchAudio;
+extern Option<bool> StretchConcealment;
 #endif
 #ifdef FLYCAST_A35_AICA_DEFERRED
+extern Option<int> AicaWorker;
 extern Option<int> AicaWorkerMode;
+extern Option<int> AicaTickBatch;
+extern Option<bool> AicaFastJoin;
+#endif
+#ifdef FLYCAST_A35_TA_WORKER
+extern Option<bool> ParallelTASubmission;
 #endif
 extern Option<int> AudioBufferSize;	//In samples ,*4 for bytes
 extern Option<bool> AutoLatency;
@@ -462,6 +480,14 @@ extern Option<bool> Fog;
 extern Option<bool> FloatVMUs;
 extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
+extern Option<bool> DeferRenderDoneWait;
+#ifdef FLYCAST_A35_MALI
+extern Option<bool> MaliTiming;
+extern Option<bool> MaliTextureDescriptors;
+extern Option<bool> MaliHwDepth;
+extern Option<bool> MaliClearFrame;
+extern Option<bool> MaliSkipBinds;
+#endif
 extern Option<bool> DelayFrameSwapping;	// Delay swapping frame until FB_R_SOF matches FB_W_SOF
 extern Option<bool> WidescreenGameHacks;
 extern std::array<Option<int>, 4> CrosshairColor;

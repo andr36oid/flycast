@@ -27,6 +27,22 @@
 #include "desc_set.h"
 #include <array>
 #include <unordered_map>
+#ifdef FLYCAST_A35_MALI
+#include "hw/pvr/gpu_probe.h"
+#include <map>
+#endif
+
+// Depth from the rasterizer instead of gl_FragDepth. Keeps early depth test and
+// forward pixel kill alive on tile-based GPUs. Dreamcast only, needs per-pixel 1/W.
+static inline bool UseHwDepth()
+{
+#ifdef FLYCAST_A35_MALI
+	return config::MaliHwDepth && !settings.platform.isNaomi2() && !config::NativeDepthInterpolation
+			&& VulkanContext::Instance()->GetDepthFormat() == vk::Format::eD32SfloatS8Uint;
+#else
+	return false;
+#endif
+}
 
 class DescriptorSets
 {
@@ -43,6 +59,10 @@ public:
 	{
 		perFrameDescSet = perFrameAlloc.alloc();
 		perPolyDescSets.clear();
+#ifdef FLYCAST_A35_MALI
+		dreamcastTextureSets.clear();
+		boundPolySet = nullptr;
+#endif
 
 		std::vector<vk::DescriptorBufferInfo> bufferInfos;
 		bufferInfos.emplace_back(buffer, vertexUniformOffset, sizeof(VertexShaderUniforms));
@@ -74,11 +94,41 @@ public:
 			writeDescriptorSets.emplace_back(perFrameDescSet, 3, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo);
 		}
 		getContext()->GetDevice().updateDescriptorSets(writeDescriptorSets, nullptr);
+#ifdef FLYCAST_A35_MALI
+		if (config::MaliTiming)
+			++gpu_probe::rendererWork.descriptorUpdates;
+#endif
 	}
 
 	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const PolyParam& poly, int polyNumber, vk::Buffer buffer,
 			vk::DeviceSize uniformOffset, vk::DeviceSize lightOffset, bool punchThrough)
 	{
+#ifdef FLYCAST_A35_MALI
+		if (config::MaliTextureDescriptors && !poly.isNaomi2() && poly.texture != nullptr)
+		{
+			// Dreamcast polygons only bind a sampled texture at this set.
+			// Naomi 2 also binds per-polygon uniforms and uses the path below.
+			const vk::ImageView view = static_cast<Texture *>(poly.texture)->GetReadOnlyImageView();
+			const vk::Sampler sampler = samplerManager->GetSampler(poly, punchThrough);
+			auto [it, inserted] = dreamcastTextureSets.try_emplace(std::make_pair(view, sampler));
+			if (inserted)
+			{
+				it->second = perPolyAlloc.alloc();
+				const vk::DescriptorImageInfo image(sampler, view, vk::ImageLayout::eShaderReadOnlyOptimal);
+				const vk::WriteDescriptorSet write(it->second, 0, 0, vk::DescriptorType::eCombinedImageSampler, image);
+				getContext()->GetDevice().updateDescriptorSets(write, nullptr);
+				if (config::MaliTiming)
+					++gpu_probe::rendererWork.descriptorUpdates;
+			}
+			// Consecutive polygons often share one texture and sampler
+			if (!config::MaliSkipBinds || it->second != boundPolySet)
+			{
+				cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, it->second, nullptr);
+				boundPolySet = it->second;
+			}
+			return;
+		}
+#endif
 		vk::DescriptorSet perPolyDescSet;
 		auto it = perPolyDescSets.find(&poly);
 		if (it == perPolyDescSets.end())
@@ -109,11 +159,18 @@ public:
 			}
 
 			getContext()->GetDevice().updateDescriptorSets(writeDescriptorSets, nullptr);
+#ifdef FLYCAST_A35_MALI
+			if (config::MaliTiming)
+				++gpu_probe::rendererWork.descriptorUpdates;
+#endif
 			perPolyDescSets[&poly] = perPolyDescSet;
 		}
 		else
 			perPolyDescSet = it->second;
 		cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, perPolyDescSet, nullptr);
+#ifdef FLYCAST_A35_MALI
+		boundPolySet = perPolyDescSet;
+#endif
 	}
 
 	void bindPerPolyDescriptorSets(vk::CommandBuffer cmdBuffer, const ModifierVolumeParam& mvParam, int polyNumber, vk::Buffer buffer,
@@ -138,6 +195,9 @@ public:
 		else
 			perPolyDescSet = it->second;
 		cmdBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, perPolyDescSet, nullptr);
+#ifdef FLYCAST_A35_MALI
+		boundPolySet = perPolyDescSet;
+#endif
 	}
 
 	void bindPerFrameDescriptorSets(vk::CommandBuffer cmdBuffer)
@@ -151,6 +211,10 @@ public:
 		perPolyAlloc.nextFrame();
 		perFrameDescSet = vk::DescriptorSet{};
 		perPolyDescSets.clear();
+#ifdef FLYCAST_A35_MALI
+		dreamcastTextureSets.clear();
+		boundPolySet = nullptr;
+#endif
 	}
 
 	void term()
@@ -167,6 +231,10 @@ private:
 	DynamicDescSetAlloc perPolyAlloc;
 	vk::DescriptorSet perFrameDescSet = {};
 	std::unordered_map<const void *, vk::DescriptorSet> perPolyDescSets;
+#ifdef FLYCAST_A35_MALI
+	std::map<std::pair<vk::ImageView, vk::Sampler>, vk::DescriptorSet> dreamcastTextureSets;
+	vk::DescriptorSet boundPolySet;
+#endif
 
 	SamplerManager* samplerManager = nullptr;
 };
@@ -274,16 +342,19 @@ private:
 		hash |= (u64)(!settings.platform.isNaomi2() && config::NativeDepthInterpolation) << 30;
 		hash |= (u64)(pp->tcw.PixelFmt == PixelBumpMap) << 31;
 		hash |= (u64)dithering << 32;
+		hash |= (u64)UseHwDepth() << 33;
 
 		return hash;
 	}
 	u32 hash(ModVolMode mode, int cullMode, bool naomi2) const
 	{
-		return ((int)mode << 2) | cullMode | ((int)naomi2 << 5) | ((int)(!settings.platform.isNaomi2() && config::NativeDepthInterpolation) << 6);
+		return ((int)mode << 2) | cullMode | ((int)naomi2 << 5) | ((int)(!settings.platform.isNaomi2() && config::NativeDepthInterpolation) << 6)
+				| ((int)UseHwDepth() << 7);
 	}
 	u32 hash(int cullMode, bool naomi2) const
 	{
-		return cullMode | ((int)naomi2 << 2) | ((int)(!settings.platform.isNaomi2() && config::NativeDepthInterpolation) << 3);
+		return cullMode | ((int)naomi2 << 2) | ((int)(!settings.platform.isNaomi2() && config::NativeDepthInterpolation) << 3)
+				| ((int)UseHwDepth() << 4);
 	}
 
 	vk::PipelineVertexInputStateCreateInfo GetMainVertexInputStateCreateInfo(bool full = true, bool naomi2 = false) const

@@ -288,6 +288,17 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 
 	DynarecCodeEntryPtr rv = findOrCompile();  // Returns rx ptr
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+	if (bcls == BET_CLS_Dynamic)
+	{
+		// Compiling the successor can flush the source block or take a guest exception.
+		if (rv == nullptr)
+			return (void *)bm_GetCodeByVAddr(Sh4cntx.pc);
+		if (Sh4cntx.pc != dpc || bm_GetBlock(code) != rbi)
+			return (void *)rv;
+	}
+#endif
+
 	if (mmu_enabled())
 		return (void *)rv;
 	if (!stale_block)
@@ -304,8 +315,18 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 			}
 			else if (rbi->relink_data == 0)
 			{
-				rbi->pBranchBlock = bm_GetBlock(Sh4cntx.pc).get();
-				rbi->pBranchBlock->AddRef(rbi);
+				RuntimeBlockInfoPtr next = bm_GetBlock(Sh4cntx.pc);
+#ifdef FLYCAST_A35_FIGHT_JIT
+				// clear_temp_cache(false) drops temp blocks without Discard(),
+				// so neither side of a guarded link may live in the temp cache.
+				if (next == nullptr || rbi->temp_block || next->temp_block)
+					rbi->relink_data = 1;
+				else
+#endif
+				{
+					rbi->pBranchBlock = next.get();
+					rbi->pBranchBlock->AddRef(rbi);
+				}
 			}
 		}
 		else

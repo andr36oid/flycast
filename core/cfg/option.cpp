@@ -26,6 +26,17 @@ namespace config {
 
 Option<bool> DynarecEnabled("Dynarec.Enabled", true);
 Option<int> Sh4Clock("Sh4Clock", 200);
+Option<int, false> Sh4IdleSkip("Sh4IdleSkip", 0);
+#ifdef FLYCAST_A35_FIGHT_JIT
+Option<bool, false> Sh4DynamicLink("Sh4DynamicLink", true);
+Option<bool, false> Sh4PairedFloatLoad("Sh4PairedFloatLoad", true);
+Option<bool, false> Sh4PairedFloatStore("Sh4PairedFloatStore", false);
+Option<bool, false> Sh4Sq64Prefetch("Sh4Sq64Prefetch", false);
+Option<bool, false> Sh4BranchState("Sh4BranchState", true);
+Option<int, false> Sh4AuditJit("Sh4AuditJit", 0);
+Option<bool, false> Sh4FastVector("Sh4FastVector", false);
+Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
+#endif
 
 // General
 
@@ -48,9 +59,18 @@ Option<int, false> UITheme("UITheme", 0);
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
 #ifdef FLYCAST_A35
 Option<bool> StretchAudio("aica.StretchAudio", true);
+Option<bool> StretchConcealment("aica.StretchConcealment", false);
 #endif
 #ifdef FLYCAST_A35_AICA_DEFERRED
-Option<int> AicaWorkerMode("aica.WorkerMode", 0);
+// -1 enables the worker for measured titles, 0 disables it, 1 opts in for any title.
+Option<int> AicaWorker("aica.Worker", -1);
+Option<int> AicaWorkerMode("aica.WorkerMode", 1);
+// Samples per SH4 scheduler tick while the AICA worker owns the sound chip (1 = per sample).
+Option<int> AicaTickBatch("aica.TickBatch", 1);
+Option<bool> AicaFastJoin("aica.FastJoin", false);
+#endif
+#ifdef FLYCAST_A35_TA_WORKER
+Option<bool> ParallelTASubmission("pvr.ParallelTASubmission", false);
 #endif
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
@@ -92,6 +112,18 @@ Option<bool> Fog("rend.Fog", true);
 Option<bool> FloatVMUs("rend.FloatVMUs");
 Option<bool> Rotate90("rend.Rotate90");
 Option<bool> PerStripSorting("rend.PerStripSorting");
+// Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
+// wait at the next StartRender instead. Screen renders only.
+Option<bool> DeferRenderDoneWait("pvr.DeferRenderDoneWait", false);
+#ifdef FLYCAST_A35_MALI
+Option<bool> MaliTiming("rend.MaliTiming", false);
+Option<bool> MaliTextureDescriptors("rend.MaliTextureDescriptors", false);
+// Hardware depth instead of gl_FragDepth so the GPU can reject hidden pixels before shading
+Option<bool> MaliHwDepth("rend.MaliHwDepth", false);
+// Clear the colour target at the start of every frame instead of loading the old one
+Option<bool> MaliClearFrame("rend.MaliClearFrame", false);
+Option<bool> MaliSkipBinds("rend.MaliSkipBinds", false);
+#endif
 #ifdef __APPLE__
 Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", false);
 #else

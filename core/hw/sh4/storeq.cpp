@@ -18,6 +18,9 @@
 #include "sh4_mem.h"
 #include "modules/mmu.h"
 #include "hw/pvr/pvr_mem.h"
+#ifdef FLYCAST_A35_FIGHT_JIT
+#include "cfg/option.h"
+#endif
 
 static u32 CCN_QACR_TR[2];
 
@@ -94,7 +97,11 @@ void setSqwHandler()
 			break;
 
 		case 4:
+#ifdef FLYCAST_A35_FIGHT_JIT
+			ctx.doSqWrite = config::Sh4Sq64Prefetch ? &sqWriteTAFast : &sqWriteTA;
+#else
 			ctx.doSqWrite = &sqWriteTA;
+#endif
 			break;
 
 		default:

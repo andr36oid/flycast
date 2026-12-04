@@ -19,6 +19,9 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "texture.h"
+#ifdef FLYCAST_A35_MALI
+#include "hw/pvr/gpu_probe.h"
+#endif
 
 #include <algorithm>
 #include <memory>
@@ -149,6 +152,9 @@ void setImageLayout(vk::CommandBuffer const& commandBuffer, vk::Image image, vk:
 
 void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
 {
+#ifdef FLYCAST_A35_MALI
+	const u64 uploadStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
+#endif
 	vk::Format format = vk::Format::eUndefined;
 	u32 dataSize = width * height * 2;
 	switch (tex_type)
@@ -189,6 +195,17 @@ void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped,
 	else
 		isNew = false;
 	SetImage(dataSize, data, isNew, mipmapped && !mipmapsIncluded);
+#ifdef FLYCAST_A35_MALI
+	if (uploadStart != 0)
+	{
+		auto& work = gpu_probe::rendererWork;
+		++work.textureUploads;
+		if (tex_type == TextureType::_8888)
+			++work.rgbaUploads;
+		work.textureBytes += dataSize;
+		work.textureUploadUs += gpu_probe::nowUs() - uploadStart;
+	}
+#endif
 }
 
 void Texture::Init(u32 width, u32 height, vk::Format format, u32 dataSize, bool mipmapped, bool mipmapsIncluded)

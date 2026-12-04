@@ -34,6 +34,9 @@ android {
                 arguments += "-DSENTRY_UPLOAD_URL="
                 arguments += "-DUSE_OPENMP=OFF"
                 arguments += "-DANDROID_WEAK_API_DEFS=ON"
+                arguments += "-DCMAKE_JOB_POOLS=flycastCompile=6;flycastLink=1"
+                arguments += "-DCMAKE_JOB_POOL_COMPILE=flycastCompile"
+                arguments += "-DCMAKE_JOB_POOL_LINK=flycastLink"
                 arguments += "-DFLYCAST_A35=ON"
                 arguments += "-DFLYCAST_PGO=" + providers.gradleProperty("flycastPgo").getOrElse("")
                 arguments += "-DFLYCAST_A35_LTO=" + providers.gradleProperty("flycastThinLto").getOrElse("OFF")
@@ -45,6 +48,8 @@ android {
                 arguments += "-DFLYCAST_A35_AICA_BATCH_SIZE=" + providers.gradleProperty("flycastAicaBatchSize").getOrElse("44")
                 arguments += "-DFLYCAST_A35_AICA_DEFERRED=" + providers.gradleProperty("flycastAicaDeferred").getOrElse("OFF")
                 arguments += "-DFLYCAST_A35_FIGHT_JIT=" + providers.gradleProperty("flycastFightJit").getOrElse("OFF")
+                arguments += "-DFLYCAST_A35_TA_WORKER=" + providers.gradleProperty("flycastTaWorker").getOrElse("OFF")
+                arguments += "-DFLYCAST_A35_MALI=" + providers.gradleProperty("flycastMali").getOrElse("OFF")
             }
         }
 

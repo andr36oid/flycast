@@ -48,8 +48,17 @@ class OboeBackend : AudioBackend
 #ifdef FLYCAST_A35
 			outputFrames.fetch_add(numFrames, std::memory_order_relaxed);
 			if (stretchEnabled.load(std::memory_order_relaxed))
-				silentFrames.fetch_add(stretcher.read(backend->ringBuffer, audioData, numFrames),
-						std::memory_order_relaxed);
+			{
+				u32 missing;
+				if (concealEnabled)
+				{
+					missing = concealingStretcher.read(backend->ringBuffer, audioData, numFrames);
+					concealedFrames.store(concealingStretcher.concealedFrameCount(), std::memory_order_relaxed);
+				}
+				else
+					missing = stretcher.read(backend->ringBuffer, audioData, numFrames);
+				silentFrames.fetch_add(missing, std::memory_order_relaxed);
+			}
 			else
 #endif
 			if (!backend->ringBuffer.read((u8 *)audioData, numFrames * 4))
@@ -67,9 +76,12 @@ class OboeBackend : AudioBackend
 		OboeBackend *backend;
 #ifdef FLYCAST_A35
 		AudioStretch stretcher;
+		ConcealingAudioStretch concealingStretcher;
+		bool concealEnabled = false;
 		std::atomic_bool stretchEnabled{false};
 		std::atomic<u64> outputFrames{0};
 		std::atomic<u64> silentFrames{0};
+		std::atomic<u64> concealedFrames{0};
 #endif
 	};
 	AudioCallback audioCallback;
@@ -106,9 +118,12 @@ public:
 		ringBuffer.setCapacity((config::AudioBufferSize + SAMPLE_COUNT) * 4);
 #ifdef FLYCAST_A35
 		audioCallback.stretcher = {};
+		audioCallback.concealingStretcher = {};
+		audioCallback.concealEnabled = config::StretchConcealment;
 		audioCallback.stretchEnabled = config::StretchAudio;
 		audioCallback.outputFrames = 0;
 		audioCallback.silentFrames = 0;
+		audioCallback.concealedFrames = 0;
 #endif
 
 		oboe::AudioStreamBuilder builder;
@@ -176,10 +191,11 @@ public:
 	{
 		const u64 frames = audioCallback.outputFrames.load(std::memory_order_relaxed);
 		if (frames != 0)
-			NOTICE_LOG(AUDIO, "Oboe PCM stretch=%d output_frames=%llu underrun_frames=%llu",
+			NOTICE_LOG(AUDIO, "Oboe PCM stretch=%d output_frames=%llu underrun_frames=%llu concealed_frames=%llu",
 					audioCallback.stretchEnabled.load(std::memory_order_relaxed),
 					(unsigned long long)frames,
-					(unsigned long long)audioCallback.silentFrames.load(std::memory_order_relaxed));
+					(unsigned long long)audioCallback.silentFrames.load(std::memory_order_relaxed),
+					(unsigned long long)audioCallback.concealedFrames.load(std::memory_order_relaxed));
 	}
 #endif
 

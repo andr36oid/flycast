@@ -2,6 +2,12 @@
 #include "ta_ctx.h"
 #include "hw/holly/holly_intc.h"
 #include "pvr_mem.h"
+#ifdef FLYCAST_A35_TA_WORKER
+#include "cfg/option.h"
+#include "ta_submission_queue.h"
+#include <android/log.h>
+#include <memory>
+#endif
 
 /*
 	Threaded TA Implementation
@@ -208,10 +214,8 @@ static const HollyInterruptID ListEndInterrupt[5]=
 #ifdef FLYCAST_A35
 [[gnu::cold, gnu::noinline]]
 #endif
-static void DYNACALL ta_handle_cmd(u32 trans)
+static void DYNACALL ta_handle_cmd(u32 trans, PCW pcw)
 {
-	Ta_Dma* dat=(Ta_Dma*)(ta_tad.thd_data-32);
-
 	u32 cmd = trans>>4;
 	trans&=7;
 	//printf("Process state transition: %d || %d -> %d \n",cmd,state_in,trans&0xF);
@@ -222,10 +226,10 @@ static void DYNACALL ta_handle_cmd(u32 trans)
 	}
 	else
 	{
-		if (dat->pcw.ParaType == ParamType_End_Of_List)
+		if (pcw.ParaType == ParamType_End_Of_List)
 		{
 			if (ta_fsm_cl==7)
-				ta_fsm_cl=dat->pcw.ListType;
+				ta_fsm_cl=pcw.ListType;
 			//printf("List %d ended\n",ta_fsm_cl);
 
 			if (settings.platform.isNaomi2())
@@ -235,10 +239,10 @@ static void DYNACALL ta_handle_cmd(u32 trans)
 			ta_fsm_cl=7;
 			trans=TAS_NS;
 		}
-		else if (dat->pcw.ParaType == ParamType_Polygon_or_Modifier_Volume)
+		else if (pcw.ParaType == ParamType_Polygon_or_Modifier_Volume)
 		{
 			if (ta_fsm_cl==7)
-				ta_fsm_cl=dat->pcw.ListType;
+				ta_fsm_cl=pcw.ListType;
 
 			if (!IsModVolList(ta_fsm_cl))
 				trans=TAS_PLV32;
@@ -246,10 +250,10 @@ static void DYNACALL ta_handle_cmd(u32 trans)
 				trans=TAS_MLV64;
 
 		}
-		else if (dat->pcw.ParaType == ParamType_Sprite)
+		else if (pcw.ParaType == ParamType_Sprite)
 		{
 			if (ta_fsm_cl==7)
-				ta_fsm_cl=dat->pcw.ListType;
+				ta_fsm_cl=pcw.ListType;
 
 			//verify(!IsModVolList(ta_fsm_cl));	// fails with "F1 World Grand Prix for Dreamcast" and only with dynarec...
 			trans=TAS_PLV32;
@@ -260,7 +264,7 @@ static void DYNACALL ta_handle_cmd(u32 trans)
 		}
 	}
 
-	u32 state_in = (trans<<8) | (dat->pcw.ParaType<<5) | (dat->pcw.obj_ctrl>>2)%32;
+	u32 state_in = (trans<<8) | (pcw.ParaType<<5) | (pcw.obj_ctrl>>2)%32;
 	ta_cur_state=(ta_state)(ta_fsm[state_in]&0xF);
 	verify(ta_cur_state<=7);
 }
@@ -508,6 +512,9 @@ static void markObjectListBlocks(int renderPass)
 
 void ta_vtx_ListInit(bool continuation)
 {
+#ifdef FLYCAST_A35_TA_WORKER
+	finishTaSubmission();
+#endif
 	if (!continuation)
 		taRenderPass = 0;
 	else
@@ -524,6 +531,9 @@ void ta_vtx_ListInit(bool continuation)
 
 void ta_vtx_SoftReset()
 {
+#ifdef FLYCAST_A35_TA_WORKER
+	finishTaSubmission();
+#endif
 	ta_cur_state = TAS_NS;
 }
 
@@ -541,20 +551,8 @@ static void ta_packet_error(bool noContext)
 	}
 }
 
-static void DYNACALL ta_thd_data32_i(const simd256_t *data)
+static inline void advanceTaState(PCW pcw)
 {
-	if (unlikely(ta_ctx == nullptr))
-		return ta_packet_error(true);
-	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
-		return ta_packet_error(false);
-
-	// First byte is PCW
-	PCW pcw = *(const PCW*)data;
-	u8 *const dst = ta_tad.thd_data;
-	std::memcpy(dst, data, sizeof(*data));
-	ta_tad.thd_data = dst + sizeof(*data);
-
-	//process TA state
 	const u32 current = ta_cur_state;
 #ifdef FLYCAST_A35
 	// A 32-byte vertex in an open 32-byte list leaves the FSM unchanged.
@@ -574,8 +572,70 @@ static void DYNACALL ta_thd_data32_i(const simd256_t *data)
 	}
 	else
 	{
-		ta_handle_cmd(trans);
+		ta_handle_cmd(trans, pcw);
 	}
+}
+
+#ifdef FLYCAST_A35_TA_WORKER
+static std::unique_ptr<TaSubmissionQueue> taWorker;
+static bool taWorkerConfigured;
+
+void finishTaSubmission()
+{
+	if (taWorker != nullptr)
+		taWorker->join();
+}
+
+void stopTaSubmission()
+{
+	taWorker.reset();
+	taWorkerConfigured = false;
+}
+
+void logTaSubmission()
+{
+	if (taWorker != nullptr)
+		__android_log_print(ANDROID_LOG_INFO, "FlycastTA", "packets=%llu waits=%llu wait_ns=%llu",
+				(unsigned long long)taWorker->packets, (unsigned long long)taWorker->waits,
+				(unsigned long long)taWorker->waitNs);
+}
+#endif
+
+static void DYNACALL ta_thd_data32_i(const simd256_t *data)
+{
+	if (unlikely(ta_ctx == nullptr))
+		return ta_packet_error(true);
+	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
+		return ta_packet_error(false);
+
+	const PCW pcw = *reinterpret_cast<const PCW *>(data);
+	u8 *const dst = ta_tad.thd_data;
+	ta_tad.thd_data = dst + sizeof(*data);
+
+#ifdef FLYCAST_A35_TA_WORKER
+	if (!taWorkerConfigured)
+	{
+		if (config::ParallelTASubmission && !config::GGPOEnable && settings.content.gameId == "RDC-0140")
+			taWorker = std::make_unique<TaSubmissionQueue>([](const SQBuffer& packet, u8 *destination) {
+				std::memcpy(destination, &packet, sizeof(packet));
+				advanceTaState(*reinterpret_cast<const PCW *>(&packet));
+			});
+		taWorkerConfigured = true;
+	}
+	if (taWorker != nullptr)
+	{
+		// A list end can raise an immediate Holly interrupt. Process it
+		// on SH4 after the previous asynchronous packets are complete.
+		if (pcw.ParaType != ParamType_End_Of_List)
+		{
+			taWorker->append(data, dst);
+			return;
+		}
+		taWorker->join();
+	}
+#endif
+	std::memcpy(dst, data, sizeof(*data));
+	advanceTaState(pcw);
 }
 
 void DYNACALL ta_vtx_data32(const SQBuffer *data)
@@ -590,6 +650,52 @@ void DYNACALL TAWriteSQ(u32 address, const SQBuffer *buffers)
 	if (unlikely((address & 0x01800000) != 0))
 		return TAWriteSQNonPolygon(address, packet);
 	ta_thd_data32_i(reinterpret_cast<const simd256_t *>(packet));
+}
+
+// Read the packet in the same widths as the store queue producer, so
+// the Cortex-A35 can forward each 64-bit store instead of draining it.
+void DYNACALL sqWriteTAFast(u32 dest, Sh4Context *ctx)
+{
+	const u64 *src = reinterpret_cast<const u64 *>(&ctx->sq_buffer[(dest >> 5) & 1]);
+	if (unlikely((dest & 0x01800000) != 0))
+		return TAWriteSQNonPolygon(dest, reinterpret_cast<const SQBuffer *>(src));
+#ifdef FLYCAST_A35_TA_WORKER
+	if (unlikely(!taWorkerConfigured || taWorker != nullptr))
+		return ta_thd_data32_i(reinterpret_cast<const simd256_t *>(src));
+#endif
+	u8 *const dst = ta_tad.thd_data;
+	if (unlikely(ta_ctx == nullptr))
+		return ta_packet_error(true);
+	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
+		return ta_packet_error(false);
+
+	u64 w0, w1, w2, w3;
+#if defined(__aarch64__)
+	// Keep the compiler from merging these into 128-bit loads.
+	asm("ldr %0, [%4]\n\t"
+		"ldr %1, [%4, #8]\n\t"
+		"ldr %2, [%4, #16]\n\t"
+		"ldr %3, [%4, #24]"
+		: "=&r"(w0), "=&r"(w1), "=&r"(w2), "=&r"(w3)
+		: "r"(src) : "memory");
+	// The buffer is written front to back; ask for the line 4 packets ahead.
+	if (dst - ta_tad.thd_root + 128 < (ptrdiff_t)TA_DATA_SIZE)
+		__builtin_prefetch(dst + 128, 1, 3);
+#else
+	std::memcpy(&w0, src, 8);
+	std::memcpy(&w1, src + 1, 8);
+	std::memcpy(&w2, src + 2, 8);
+	std::memcpy(&w3, src + 3, 8);
+#endif
+	std::memcpy(dst, &w0, sizeof(w0));
+	std::memcpy(dst + 8, &w1, sizeof(w1));
+	std::memcpy(dst + 16, &w2, sizeof(w2));
+	std::memcpy(dst + 24, &w3, sizeof(w3));
+	ta_tad.thd_data = dst + sizeof(SQBuffer);
+
+	PCW pcw;
+	pcw.full = (u32)w0;
+	advanceTaState(pcw);
 }
 #endif
 

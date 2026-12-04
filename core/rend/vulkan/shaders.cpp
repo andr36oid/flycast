@@ -27,6 +27,7 @@ static const char VertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+	vec4 depthScale;
 } uniformBuffer;
 
 layout (location = 0) in vec4         in_pos;
@@ -56,7 +57,12 @@ void main()
 #if DIV_POS_Z != 1
 	vtx_uv.xy *= vpos.z;
 	vpos.w = 1.0;
+#if HW_DEPTH == 1
+	// 1/W is linear in screen space, so the rasterizer can interpolate it
+	vpos.z = clamp(vtx_uv.z * uniformBuffer.depthScale.x, 0.0, 1.0);
+#else
 	vpos.z = 0.0;
+#endif
 #endif
 	gl_Position = vpos;
 }
@@ -285,12 +291,14 @@ void main()
 
 	//color.rgb = vec3(gl_FragCoord.w * uniformBuffer.sp_FOG_DENSITY / 128.0);
 
+#if HW_DEPTH == 0
 #if DIV_POS_Z == 1
 	highp float w = 100000.0 / vtx_uv.z;
 #else
 	highp float w = 100000.0 * vtx_uv.z;
 #endif
 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
+#endif
 
 #if DITHERING == 1
 	float ditherTable[16] = float[](
@@ -311,6 +319,7 @@ extern const char ModVolVertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+	vec4 depthScale;
 } uniformBuffer;
 
 layout (location = 0) in vec4 in_pos;
@@ -326,7 +335,11 @@ void main()
 #else
 	depth = vpos.z;
 	vpos.w = 1.0;
+#if HW_DEPTH == 1
+	vpos.z = clamp(depth * uniformBuffer.depthScale.x, 0.0, 1.0);
+#else
 	vpos.z = 0.0;
+#endif
 #endif
 	gl_Position = vpos;
 }
@@ -343,12 +356,14 @@ layout (push_constant) uniform pushBlock
 
 void main()
 {
+#if HW_DEPTH == 0
 #if DIV_POS_Z == 1
 	highp float w = 100000.0 / depth;
 #else
 	highp float w = 100000.0 * depth;
 #endif
 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
+#endif
 	FragColor = vec4(0.0, 0.0, 0.0, pushConstants.sp_ShaderColor);
 }
 )";
@@ -627,6 +642,7 @@ static const char N2VertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+	vec4 depthScale;
 } uniformBuffer;
 
 layout (location = 0) in vec4         in_pos;
@@ -684,6 +700,7 @@ extern const char N2ModVolVertexShaderSource[] = R"(
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
 {
 	mat4 ndcMat;
+	vec4 depthScale;
 } uniformBuffer;
 
 layout (std140, set = 1, binding = 2) uniform N2VertexShaderUniforms
@@ -729,6 +746,7 @@ vk::UniqueShaderModule ShaderManager::compileShader(const VertexShaderParams& pa
 	{
 		src.addConstant("pp_Gouraud", (int)params.gouraud)
 				.addConstant("DIV_POS_Z", (int)params.divPosZ)
+				.addConstant("HW_DEPTH", (int)params.hwDepth)
 				.addSource(GouraudSource)
 				.addSource(VertexShaderSource);
 	}
@@ -761,6 +779,7 @@ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& 
 		.addConstant("pp_Palette", params.palette)
 		.addConstant("DIV_POS_Z", (int)params.divPosZ)
 		.addConstant("DITHERING", (int)params.dithering)
+		.addConstant("HW_DEPTH", (int)params.hwDepth)
 		.addSource(GouraudSource)
 		.addSource(FragmentShaderTop)
 		.addSource(FragmentShaderCommon)
@@ -772,13 +791,15 @@ vk::UniqueShaderModule ShaderManager::compileShader(const ModVolShaderParams& pa
 {
 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eVertex,
 			VulkanSource().addConstant("DIV_POS_Z", (int)params.divPosZ)
+				.addConstant("HW_DEPTH", (int)params.hwDepth)
 				.addSource(params.naomi2 ? N2ModVolVertexShaderSource : ModVolVertexShaderSource).generate());
 }
 
-vk::UniqueShaderModule ShaderManager::compileModVolFragmentShader(bool divPosZ)
+vk::UniqueShaderModule ShaderManager::compileModVolFragmentShader(bool divPosZ, bool hwDepth)
 {
 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eFragment,
 			VulkanSource().addConstant("DIV_POS_Z", (int)divPosZ)
+				.addConstant("HW_DEPTH", (int)hwDepth)
 				.addSource(ModVolFragmentShaderSource).generate());
 }
 

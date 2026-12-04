@@ -19,6 +19,9 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "vulkan_context.h"
+#ifdef FLYCAST_A35_MALI
+#include "hw/pvr/gpu_probe.h"
+#endif
 #include "vulkan_renderer.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -853,6 +856,7 @@ void VulkanContext::CreateSwapChain()
 		}
 
 	    depthFormat = findDepthFormat(physicalDevice);
+		NOTICE_LOG(RENDERER, "Vulkan depth format: %s", vk::to_string(GetDepthFormat()).c_str());
 		if (depthFormat == vk::Format::eUndefined) {
 			SetWindowSize(0, 0);
 			throw InvalidVulkanContext();
@@ -989,9 +993,15 @@ void VulkanContext::NewFrame()
 	recreateSwapChainIfNeeded();
 	if (!IsValid())
 		throw InvalidVulkanContext();
+#ifdef FLYCAST_A35_MALI
+	const u64 acquireStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
+#endif
 	vk::Result res = device->acquireNextImageKHR(*swapChain, UINT64_MAX, *imageAcquiredSemaphores[currentSemaphore], nullptr, &currentImage);
 	if (res != vk::Result::eSuccess)
 		throw InvalidVulkanContext();
+#ifdef FLYCAST_A35_MALI
+	const u64 fenceStart = acquireStart != 0 ? gpu_probe::nowUs() : 0;
+#endif
 	try {
 		res = device->waitForFences(*drawFences[currentImage], true, UINT64_MAX);
 		if (res != vk::Result::eSuccess)
@@ -1000,6 +1010,11 @@ void VulkanContext::NewFrame()
 		WARN_LOG(RENDERER, "vk:SystemError: %s", e.what());
 		throw FlycastException("Vulkan system error");
 	}
+#ifdef FLYCAST_A35_MALI
+	if (fenceStart != 0)
+		__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanWait", "acquire_us=%llu swap_fence_us=%llu",
+				(unsigned long long)(fenceStart - acquireStart), (unsigned long long)(gpu_probe::nowUs() - fenceStart));
+#endif
 	device->resetCommandPool(*commandPools[currentImage], vk::CommandPoolResetFlagBits::eReleaseResources);
 	inFlightObjects[currentImage].clear();
 	vk::CommandBuffer commandBuffer = *commandBuffers[currentImage];
@@ -1044,7 +1059,15 @@ void VulkanContext::Present() noexcept
 	{
 		try {
 			DoSwapAutomation();
+#ifdef FLYCAST_A35_MALI
+			const u64 presentStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
+#endif
 			vk::Result res = swappyvk::present(presentQueue, vk::PresentInfoKHR(1, &(*renderCompleteSemaphores[currentSemaphore]), 1, &(*swapChain), &currentImage));
+#ifdef FLYCAST_A35_MALI
+			if (presentStart != 0)
+				__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanWait", "present_us=%llu",
+						(unsigned long long)(gpu_probe::nowUs() - presentStart));
+#endif
 #if defined(VK_USE_PLATFORM_METAL_EXT) || defined(__APPLE__)
 			// presentKHR lists eSuboptimalKHR as a success code so it is
 			// returned rather than thrown. Treat it as a request to

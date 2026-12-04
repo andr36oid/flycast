@@ -161,7 +161,13 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 	}
 
 	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering);
-	cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+#ifdef FLYCAST_A35_MALI
+	if (!config::MaliSkipBinds || pipeline != boundPipeline)
+#endif
+	{
+		cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+		boundPipeline = pipeline;
+	}
 	if (poly.pcw.Texture || poly.isNaomi2())
 	{
 		vk::DeviceSize offset = 0;
@@ -215,6 +221,7 @@ void Drawer::DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<So
 			SetTileClip(cmdBuffer, polyParam.tileclip, scissorRect);
 			cmdBuffer.drawIndexed(param.count, 1, rendContext->idx.size() + param.first, 0, 0);
 		}
+		boundPipeline = nullptr;
 	}
 }
 
@@ -290,6 +297,7 @@ void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int coun
 	pipeline = pipelineManager->GetModifierVolumePipeline(ModVolMode::Final, 0, false);
 	cmdBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 	cmdBuffer.drawIndexed(4, 1, 0, 0, 0);
+	boundPipeline = nullptr;
 }
 
 void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms)
@@ -344,6 +352,7 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 	}
 
 	currentScissor = vk::Rect2D();
+	boundPipeline = nullptr;
 
 	vk::CommandBuffer cmdBuffer = BeginRenderPass();
 
@@ -363,6 +372,15 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 	// Upload vertex and index buffers
 	VertexShaderUniforms vtxUniforms;
 	vtxUniforms.ndcMat = matrices.GetNormalMatrix();
+	{
+		// Map 1/W into [0, 1] for hardware depth. Same range as the GLES renderer.
+		float maxZ = rendContext->fZ_max;
+		if (!std::isfinite(maxZ) || maxZ <= 0.f || maxZ > 1048576.f)
+			maxZ = 10 * 1024;
+		maxZ *= 1.001f;
+		vtxUniforms.depthScale[0] = 1.f / maxZ;
+		vtxUniforms.depthScale[1] = vtxUniforms.depthScale[2] = vtxUniforms.depthScale[3] = 0.f;
+	}
 
 	UploadMainBuffer(vtxUniforms, fragUniforms);
 
@@ -513,9 +531,12 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 			rttPipelineManager->GetRenderPass(), imageViews, width, height, 1));
 
 	const std::array<vk::ClearValue, 2> clear_colors = { vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 1.f }), vk::ClearDepthStencilValue { 0.f, 0 } };
+#ifdef FLYCAST_A35_MALI
+	commandPool->StartGpuTimer(commandBuffer, config::RenderToTextureBuffer ? "rtt-readback" : "rtt");
+#endif
 	commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(rttPipelineManager->GetRenderPass(),	*framebuffers[GetCurrentImage()],
 			vk::Rect2D( { 0, 0 }, { width, height }), clear_colors), vk::SubpassContents::eInline);
-	commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)width, (float)height, 1.0f, 0.0f));
+	commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)width, (float)height, UseHwDepth() ? 0.f : 1.f, UseHwDepth() ? 1.f : 0.f));
 	Rect scissor = matrices.getBaseScissor();
 	baseScissor = vk::Rect2D(vk::Offset2D(scissor.origin.x, scissor.origin.y), vk::Extent2D(scissor.size.x, scissor.size.y));
 	commandBuffer.setScissor(0, baseScissor);
@@ -550,6 +571,9 @@ void TextureDrawer::EndRenderPass()
 		currentCommandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 						vk::PipelineStageFlagBits::eHost, {}, nullptr, bufferMemoryBarrier, nullptr);
 	}
+#ifdef FLYCAST_A35_MALI
+	commandPool->StopGpuTimer(currentCommandBuffer);
+#endif
 	currentCommandBuffer.end();
 
 	currentCommandBuffer = nullptr;
@@ -699,15 +723,25 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 			transitionNeeded[GetCurrentImage()] = false;
 		}
 
-		vk::RenderPass renderPass = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer ? *renderPassClear : *renderPassLoad;
+		bool clear = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer;
+#ifdef FLYCAST_A35_MALI
+		// This DOA2 trial can clear the screen attachment before drawing.
+		// Keep guest framebuffer contents for other titles.
+		if (config::MaliClearFrame && !emulateFramebuffer && settings.content.gameId == "RDC-0140")
+			clear = true;
+#endif
+		vk::RenderPass renderPass = clear ? *renderPassClear : *renderPassLoad;
 		clearNeeded[GetCurrentImage()] = false;
 		const std::array<vk::ClearValue, 2> clear_colors = { vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 1.f }), vk::ClearDepthStencilValue { 0.f, 0 } };
+#ifdef FLYCAST_A35_MALI
+		commandPool->StartGpuTimer(commandBuffer, renderPass == *renderPassClear ? "screen-clear" : "screen-load");
+#endif
 		commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(renderPass, *framebuffers[GetCurrentImage()],
 				vk::Rect2D( { 0, 0 }, viewport), clear_colors), vk::SubpassContents::eInline);
 		currentCommandBuffer = commandBuffer;
 		renderPassStarted = true;
 	}
-	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, 1.0f, 0.0f));
+	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, UseHwDepth() ? 0.f : 1.f, UseHwDepth() ? 1.f : 0.f));
 
 	matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
 
@@ -722,6 +756,9 @@ void ScreenDrawer::EndRenderPass()
 	if (!renderPassStarted)
 		return;
 	currentCommandBuffer.endRenderPass();
+#ifdef FLYCAST_A35_MALI
+	commandPool->StopGpuTimer(currentCommandBuffer);
+#endif
 	if (emulateFramebuffer)
 	{
 		scaleAndWriteFramebuffer(currentCommandBuffer, colorAttachments[GetCurrentImage()].get());

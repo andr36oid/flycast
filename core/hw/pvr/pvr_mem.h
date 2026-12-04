@@ -14,6 +14,8 @@ void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count);
 void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb);
 #ifdef FLYCAST_A35_FIGHT_JIT
 void TAWriteSQNonPolygon(u32 address, const SQBuffer *sq);
+// Store queue flush handler for QACR area 4 with the MMU off.
+void DYNACALL sqWriteTAFast(u32 dest, Sh4Context *ctx);
 #endif
 
 void YUV_init();
