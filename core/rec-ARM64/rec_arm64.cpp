@@ -47,6 +47,7 @@ using namespace vixl::aarch64;
 #include "hw/mem/addrspace.h"
 #include "oslib/virtmem.h"
 #include "emulator.h"
+#include "stdclass.h"
 #ifdef FLYCAST_A35_FIGHT_JIT
 #include "cfg/option.h"
 #endif
@@ -61,6 +62,7 @@ struct DynaRBI : RuntimeBlockInfo
 	bool dynamicLink = false;
 	bool inlineDispatch = false;
 	bool geometryRegion = false;
+	u32 forwardPairEntry = 0;
 	// Self-loop block: offsets from the start of the block's code.
 	// loopEdgeOffset is the one instruction that is patched when the block
 	// is linked to or unlinked from itself. 0 if not a self-loop block.
@@ -190,16 +192,10 @@ GeometryBlocks decodeGeometryRegion(const RuntimeBlockInfo& entry)
 	return blocks;
 }
 
-// Record guest architectural state, plus the store queues, before each
-// block. The ordinary and region audit modes use the same signature from
-// separate savestate replays, so MMIO and FIFO writes are never replayed
-// on a live machine to make the comparison.
-void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
+// Fingerprint the architectural registers and store queues. The PC is
+// passed explicitly because ordinary links need not keep its memory copy.
+u64 guestStateFingerprint(const Sh4Context *ctx)
 {
-	constexpr unsigned maxSamples = 256;
-	static unsigned sample = 0;
-	if (sample == maxSamples || (sample == 0 && pc != geometryHead))
-		return;
 	u64 hash = 14695981039346656037ull;
 	const auto mix = [&hash](const void *data, size_t size) {
 		const u8 *bytes = static_cast<const u8 *>(data);
@@ -210,8 +206,63 @@ void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
 	const u32 sr = ctx->sr.getFull();
 	mix(&sr, sizeof(sr));
 	mix(&ctx->fpscr, sizeof(ctx->fpscr));
+	return hash;
+}
+
+// Compare separate savestate replays so that each MMIO and FIFO operation
+// happens once. The first hot geometry PC is the trigger for both audits.
+void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
+{
+	constexpr unsigned maxSamples = 256;
+	static unsigned sample = 0;
+	if (sample == maxSamples || (sample == 0 && pc != geometryHead))
+		return;
 	NOTICE_LOG(DYNAREC, "SH4 geometry audit %u pc=%08x cycles=%d state=%016llx",
-			++sample, pc, cycles, (unsigned long long)hash);
+			++sample, pc, cycles, (unsigned long long)guestStateFingerprint(ctx));
+}
+
+int forwardPairMode()
+{
+#ifndef NO_BLOCK_LINKING
+	if (usesCycleRegister() && !mmu_enabled() && config::Sh4SelfLoops == 0 && config::Sh4GeometryRegion == 0)
+		return config::Sh4ForwardPairs;
+#endif
+	return 0;
+}
+
+void auditForwardPairBlock(u32 pc, s32 cycles, const Sh4Context *ctx, unsigned paired)
+{
+	struct Checkpoint
+	{
+		u32 pc;
+		s32 cycles;
+		u64 state;
+		unsigned paired;
+	};
+	static std::array<Checkpoint, 1024> trace;
+	static size_t count = 0;
+	if (count == trace.size() || (count == 0 && pc != geometryHead))
+		return;
+	trace[count++] = { pc, cycles, guestStateFingerprint(ctx), paired };
+	if (count != trace.size())
+		return;
+
+	// A burst of per-block messages can overrun the Android log socket.
+	const std::string path = get_writable_data_path("forward-pair-audit.txt");
+	const std::string partial = path + ".part";
+	FILE *file = fopen(partial.c_str(), "w");
+	if (file != nullptr)
+	{
+		for (size_t i = 0; i < trace.size(); ++i)
+		{
+			const auto& row = trace[i];
+			fprintf(file, "SH4 forward pair audit %zu pc=%08x cycles=%d state=%016llx paired=%u\n",
+					i + 1, row.pc, row.cycles, (unsigned long long)row.state, row.paired);
+		}
+		if (fclose(file) == 0 && std::rename(partial.c_str(), path.c_str()) == 0)
+			return;
+	}
+	WARN_LOG(DYNAREC, "Could not save forward-pair audit to %s", path.c_str());
 }
 }
 #endif
@@ -1521,6 +1572,12 @@ public:
 		// Region audit also visits ordinary blocks after a cycle-budget exit.
 		if ((regionMode == 2 || regionMode == 3) && isGeometryPC(block->vaddr) && geometryOptionsAllowed())
 			emitGeometryAudit(block->vaddr);
+		const int pairMode = forwardPairMode();
+		const bool pairEntry = (pairMode == 1 || pairMode == 3) && !force_checks && optimise && !block->temp_block;
+		if (pairMode == 2 || pairMode == 3)
+			emitForwardPairAudit(*static_cast<DynaRBI *>(block), pairEntry);
+		else if (pairEntry)
+			static_cast<DynaRBI *>(block)->forwardPairEntry = GetBuffer()->GetCursorOffset();
 #endif
 
 		Sub(cycles, cycles, block->guest_cycles);
@@ -1600,6 +1657,23 @@ public:
 	}
 
 #ifdef FLYCAST_A35_FIGHT_JIT
+	void emitForwardPairAudit(DynaRBI& block, bool pairEntry)
+	{
+		Mov(w3, 0);
+		if (pairEntry)
+		{
+			Label audit;
+			B(&audit);
+			block.forwardPairEntry = GetBuffer()->GetCursorOffset();
+			Mov(w3, 1);
+			Bind(&audit);
+		}
+		Mov(w0, block.vaddr);
+		Mov(w1, w26);
+		Mov(x2, x28);
+		GenCallRuntime(auditForwardPairBlock);
+	}
+
 	void emitGeometryAudit(u32 pc)
 	{
 		Mov(w0, pc);
@@ -2042,6 +2116,57 @@ public:
 			Nop();
 	}
 
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
+	bool relinkForwardPair(RuntimeBlockInfo *block, const Register& condition, Condition exitFlags)
+	{
+		const int mode = forwardPairMode();
+		if ((mode != 1 && mode != 3) || block->temp_block || !block->read_only
+				|| block->BranchBlock <= block->vaddr)
+			return false;
+
+		// Use the T=0 edge, which is the common path in the profiled fight.
+		// The alternate edge and a depleted budget retain normal entry.
+		const bool takenWhenSet = (block->BlockType & 1) != 0;
+		const auto *zero = static_cast<const DynaRBI *>(takenWhenSet ? block->pNextBlock : block->pBranchBlock);
+		const auto *one = static_cast<const DynaRBI *>(takenWhenSet ? block->pBranchBlock : block->pNextBlock);
+		if (zero->forwardPairEntry == 0 || one->temp_block)
+			return false;
+		const auto *pairedEntry = reinterpret_cast<const u8 *>(zero->code) + zero->forwardPairEntry;
+		const auto *from = GetCursorAddress<const u8 *>();
+		// CBZ and B.cond reach ±1 MiB. Leave room for the guard instruction too.
+		const ptrdiff_t distance = pairedEntry - from;
+		if (distance <= -1024 * 1024 + 8 || distance >= 1024 * 1024 - 8)
+			return false;
+
+		auto *start = GetCursorAddress<Instruction *>();
+		Label paired, tOne;
+		BindToOffset(&paired, pairedEntry - GetBuffer()->GetStartAddress<const u8 *>());
+		if (exitFlags == al)
+		{
+			// Shift the live counter's sign into bit zero and fold it into T.
+			// Only T=0 with nonnegative remaining cycles can take the shortcut.
+			Orr(w9, condition, Operand(w26, LSR, 31));
+			Cbz(w9, &paired);
+			Tbnz(condition, 0, &tOne);
+		}
+		else
+		{
+			// If T was clear, compare the live budget with zero. Otherwise
+			// the injected N flag prevents the branch around the scheduler.
+			Ccmp(w26, 0, NFlag, InvertCondition(exitFlags));
+			B(&paired, pl);
+			Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+			Tbnz(w11, 0, &tOne);
+		}
+		GenBranch((DynaCode *)zero->code);
+		Bind(&tOne);
+		GenBranch((DynaCode *)one->code);
+		// Preserve the patch slot and its normal block invalidation protocol.
+		EnsureCodeSize(start, 9);
+		return true;
+	}
+#endif
+
 	u32 RelinkBlock(RuntimeBlockInfo *block)
 	{
 		ptrdiff_t start_offset = GetBuffer()->GetCursorOffset();
@@ -2110,6 +2235,8 @@ public:
 #if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
 			if (block->pBranchBlock != nullptr && block->pNextBlock != nullptr)
 			{
+				if (relinkForwardPair(block, condition, exitFlags))
+					break;
 				const ptrdiff_t from = GetBuffer()->GetCursorOffset();
 				const ptrdiff_t to = reinterpret_cast<const u8 *>(block->pBranchBlock->code)
 						- GetBuffer()->GetStartAddress<const u8 *>();

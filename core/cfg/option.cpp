@@ -41,6 +41,8 @@ Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
 Option<int, false> Sh4SelfLoops("Sh4SelfLoops", 0);
 // 0 off, 1 compile the geometry region, 2 audit the block compiler, 3 audit the region.
 Option<int, false> Sh4GeometryRegion("Sh4GeometryRegion", 0);
+// 0 off, 1 fold the successor budget check, 2 audit ordinary links, 3 audit folded links.
+Option<int, false> Sh4ForwardPairs("Sh4ForwardPairs", 0);
 #endif
 
 // General
