@@ -4,7 +4,11 @@
 namespace aica::sgc
 {
 
+#ifdef FLYCAST_A35_AICA_BATCHED
+void AICA_Sample(bool readCdAudio);
+#else
 void AICA_Sample();
+#endif
 
 void WriteChannelReg(u32 channel, u32 reg, int size);
 

@@ -26,6 +26,7 @@
 #include "audio/audiostream.h"
 #include "hw/gdrom/gdrom_if.h"
 #include "cfg/option.h"
+#include "log/BitSet.h"
 #include "serialize.h"
 
 #include <algorithm>
@@ -417,6 +418,7 @@ enum PCMSType
 struct ChannelEx
 {
 	static ChannelEx Chans[64];
+	static inline u64 activeChannels;
 
 	ChannelCommonData* ccd;
 
@@ -462,13 +464,15 @@ struct ChannelEx
 		u32 DLAtt;
 		u32 DRAtt;
 		u32 DSPAtt;
+		u32 minAtt;
 		SampleType* DSPOut;
 	} VolMix;
 	
-	void (ChannelEx::*StepAEG)();
-	void (ChannelEx::*StepFEG)();
-	void (ChannelEx::*StepStream)();
-	void (ChannelEx::*StepStreamInitial)();
+	using StepFunction = void (*)(ChannelEx&);
+	StepFunction StepAEG;
+	StepFunction StepFEG;
+	StepFunction StepStream;
+	StepFunction StepStreamInitial;
 	
 	struct
 	{
@@ -561,10 +565,16 @@ struct ChannelEx
 	bool quiet;
 	int ChannelNumber;
 
-	static void (ChannelEx::*STREAM_STEP_LUT[5][2][2])();
-	static void (ChannelEx::*STREAM_INITAL_STEP_LUT[5])();
-	static void (ChannelEx::*AEG_STEP_LUT[4])();
-	static void (ChannelEx::*FEG_STEP_LUT[4])();
+	static StepFunction STREAM_STEP_LUT[5][2][2];
+	static StepFunction STREAM_INITAL_STEP_LUT[5];
+	static StepFunction AEG_STEP_LUT[4];
+	static StepFunction FEG_STEP_LUT[4];
+
+	template<void (ChannelEx::*Step)()>
+	static void runStep(ChannelEx& channel)
+	{
+		(channel.*Step)();
+	}
 
 	template<PCMSType PCMS, bool Last>
 	void StepDecodeSample(u32 CA);
@@ -594,15 +604,20 @@ struct ChannelEx
 
 	void disable()
 	{
-		enabled = false;
+		setEnabled(false);
 		SetAegState(EG_Release);
 		AEG.SetValue(0x3FF);
 		CA = 0;
 	}
 
-	void enable()
+	void setEnabled(bool value)
 	{
-		enabled = true;
+		const u64 bit = u64{1} << ChannelNumber;
+		enabled = value;
+		if (value)
+			activeChannels |= bit;
+		else
+			activeChannels &= ~bit;
 	}
 
 	SampleType InterpolateSample()
@@ -642,81 +657,51 @@ struct ChannelEx
 		return sample;
 	}
 
-	bool Step(SampleType& oLeft, SampleType& oRight, SampleType& oDsp)
-	{
-		if (!enabled) {
-			oLeft = oRight = oDsp = 0;
-			return false;
-		}
-
-		SampleType sample = InterpolateSample() << 4;
-		sample = lowPassFilter(sample);
-
-
-		//Volume & Mixer processing
-		//All attenuations are added together then applied and mixed :)
-
-		//offset is up to 511
-		//*Att is up to 511
-		//logtable handles up to 1024, anything >=255 is mute
-
-		u32 ofsatt;
-		if (ccd->VOFF == 1)
-		{
-			ofsatt = 0;
-		}
-		else
-		{
-			ofsatt = lfo.alfo + (AEG.GetValue() >> 2);
-			ofsatt = std::min(ofsatt, (u32)255); // make sure it never gets more 255 -- it can happen with some alfo/aeg combinations
-		}
-		u32 const max_att = ((16 << 4) - 1) - ofsatt;
-		
-		s32* logtable = ofsatt + tl_lut;
-
-		u32 dl = std::min(VolMix.DLAtt, max_att);
-		u32 dr = std::min(VolMix.DRAtt, max_att);
-		u32 ds = std::min(VolMix.DSPAtt, max_att);
-
-		oLeft = FPMul<s64>(sample, logtable[dl], 19);	// 16 bits
-		oRight = FPMul<s64>(sample, logtable[dr], 19);	// 16 bits
-		oDsp = FPMul<s64>(sample, logtable[ds], 15);	// 20 bits
-
-		clip_verify((s16)oLeft == oLeft);
-		clip_verify((s16)oRight == oRight);
-		clip_verify((oDsp << 12) >> 12 == oDsp);
-		clip_verify((s64)sample * oLeft >= 0);
-		clip_verify((s64)sample * oRight >= 0);
-		clip_verify((s64)sample * oDsp >= 0);
-
-		(this->*StepAEG)();
-		if (enabled)
-		{
-			(this->*StepFEG)();
-			(this->*StepStream)();
-			lfo.Step();
-		}
-		return true;
-	}
-
 	void Step(SampleType& mixl, SampleType& mixr)
 	{
-		SampleType oLeft, oRight, oDsp;
+		const u32 attenuation = ccd->VOFF ? 0 : std::min<u32>(lfo.alfo + (AEG.GetValue() >> 2), 255);
+		// The TL table rounds all values above 15 * 16 down to zero.
+		if (attenuation + VolMix.minAtt <= 15 * 16)
+		{
+			const SampleType sample = lowPassFilter(InterpolateSample() << 4);
+			SampleType left = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DLAtt, 255u)], 19);
+			SampleType right = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DRAtt, 255u)], 19);
+			const SampleType dsp = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DSPAtt, 255u)], 15);
 
-		Step(oLeft, oRight, oDsp);
+			clip_verify((s16)left == left);
+			clip_verify((s16)right == right);
+			clip_verify((dsp << 12) >> 12 == dsp);
+			clip_verify((s64)sample * left >= 0);
+			clip_verify((s64)sample * right >= 0);
+			clip_verify((s64)sample * dsp >= 0);
 
-		*VolMix.DSPOut += oDsp;
-		if (oLeft + oRight == 0 && !config::DSPEnabled)
-			oLeft = oRight = oDsp >> 4;
+			*VolMix.DSPOut += dsp;
+			if (left + right == 0 && !config::DSPEnabled)
+				left = right = dsp >> 4;
+			mixl += left;
+			mixr += right;
+		}
+		else if (FEG.active)
+		{
+			// A muted channel still advances the filter history.
+			lowPassFilter(InterpolateSample() << 4);
+		}
 
-		mixl += oLeft;
-		mixr += oRight;
+		StepAEG(*this);
+		if (enabled)
+		{
+			StepFEG(*this);
+			StepStream(*this);
+			lfo.Step();
+		}
 	}
 
 	static void StepAll(SampleType& mixl, SampleType& mixr)
 	{
-		for (ChannelEx& channel : Chans)
-			channel.Step(mixl, mixr);
+		// Channels can disable themselves during Step. Only active channels
+		// contribute to this sample, in ascending hardware channel order.
+		for (u64 remaining = activeChannels; remaining != 0; remaining &= remaining - 1)
+			Chans[Common::LeastSignificantSetBit(remaining)].Step(mixl, mixr);
 	}
 
 	void SetAegState(EGState newstate)
@@ -745,7 +730,7 @@ struct ChannelEx
 		if (AEG.state != EG_Release)
 			return;
 
-		enable();
+		setEnabled(true);
 
 		// reset AEG
 		SetAegState(EG_Attack);
@@ -761,7 +746,7 @@ struct ChannelEx
 		loop.looped = false;
 		adpcm.Reset(this);
 
-		(this->*StepStreamInitial)();
+		StepStreamInitial(*this);
 		key_printf("[%d] KEY_ON %s @ %g Hz, loop %d - AEG AR %d DC1R %d DC2V %d DC2R %d RR %d - KRS %d OCT %d FNS %d - SA %x LSA %x LEA %x",
 				ChannelNumber, stream_names[ccd->PCMS], (44100.0 * update_rate) / 1024, ccd->LPCTL,
 				ccd->AR, ccd->D1R, ccd->DL << 5, ccd->D2R, ccd->RR,
@@ -905,6 +890,7 @@ struct ChannelEx
 		}
 
 		VolMix.DSPAtt = total_level + SendLevel[ccd->IMXL];
+		VolMix.minAtt = std::min(attFull, VolMix.DSPAtt);
 	}
 
 	//Q,FLV0,FLV1,FLV2,FLV3,FLV4,FAR,FD1R,FD2R,FRR, LPOFF
@@ -1029,10 +1015,10 @@ struct ChannelEx
 	}
 };
 
-void (ChannelEx::*ChannelEx::STREAM_STEP_LUT[5][2][2])();
-void (ChannelEx::*ChannelEx::STREAM_INITAL_STEP_LUT[5])();
-void (ChannelEx::*ChannelEx::AEG_STEP_LUT[4])();
-void (ChannelEx::*ChannelEx::FEG_STEP_LUT[4])();
+ChannelEx::StepFunction ChannelEx::STREAM_STEP_LUT[5][2][2];
+ChannelEx::StepFunction ChannelEx::STREAM_INITAL_STEP_LUT[5];
+ChannelEx::StepFunction ChannelEx::AEG_STEP_LUT[4];
+ChannelEx::StepFunction ChannelEx::FEG_STEP_LUT[4];
 void (ChannelEx::Lfo::*ChannelEx::Lfo::ALFOWS_CALC[4])();
 void (ChannelEx::Lfo::*ChannelEx::Lfo::PLFOWS_CALC[4])();
 
@@ -1384,45 +1370,45 @@ static u32 CalcAttackEgSteps(float t)
 
 static void staticinitialise()
 {
-	ChannelEx::STREAM_STEP_LUT[PCM16][0][0] = &ChannelEx::StreamStep<PCM16, false, false>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][0][0] = &ChannelEx::StreamStep<PCM8, false, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][0][0] = &ChannelEx::StreamStep<ADPCM, false, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][0] = &ChannelEx::StreamStep<ADPCM_STREAM, false, false>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][0][0] = &ChannelEx::StreamStep<NOISE, false, false>;
+	ChannelEx::STREAM_STEP_LUT[PCM16][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, false, false>>;
+	ChannelEx::STREAM_STEP_LUT[PCM8][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, false, false>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, false, false>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, false, false>>;
+	ChannelEx::STREAM_STEP_LUT[NOISE][0][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, false, false>>;
 
-	ChannelEx::STREAM_STEP_LUT[PCM16][0][1] = &ChannelEx::StreamStep<PCM16, false, true>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][0][1] = &ChannelEx::StreamStep<PCM8, false, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][0][1] = &ChannelEx::StreamStep<ADPCM, false, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][1] = &ChannelEx::StreamStep<ADPCM_STREAM, false, true>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][0][1] = &ChannelEx::StreamStep<NOISE, false, true>;
+	ChannelEx::STREAM_STEP_LUT[PCM16][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, false, true>>;
+	ChannelEx::STREAM_STEP_LUT[PCM8][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, false, true>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, false, true>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, false, true>>;
+	ChannelEx::STREAM_STEP_LUT[NOISE][0][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, false, true>>;
 
-	ChannelEx::STREAM_STEP_LUT[PCM16][1][0] = &ChannelEx::StreamStep<PCM16, true, false>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][1][0] = &ChannelEx::StreamStep<PCM8, true, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][1][0] = &ChannelEx::StreamStep<ADPCM, true, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][0] = &ChannelEx::StreamStep<ADPCM_STREAM, true, false>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][1][0] = &ChannelEx::StreamStep<NOISE, true, false>;
+	ChannelEx::STREAM_STEP_LUT[PCM16][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, true, false>>;
+	ChannelEx::STREAM_STEP_LUT[PCM8][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, true, false>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, true, false>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, true, false>>;
+	ChannelEx::STREAM_STEP_LUT[NOISE][1][0] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, true, false>>;
 
-	ChannelEx::STREAM_STEP_LUT[PCM16][1][1] = &ChannelEx::StreamStep<PCM16, true, true>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][1][1] = &ChannelEx::StreamStep<PCM8, true, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][1][1] = &ChannelEx::StreamStep<ADPCM, true, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][1] = &ChannelEx::StreamStep<ADPCM_STREAM, true, true>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][1][1] = &ChannelEx::StreamStep<NOISE, true, true>;
+	ChannelEx::STREAM_STEP_LUT[PCM16][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM16, true, true>>;
+	ChannelEx::STREAM_STEP_LUT[PCM8][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<PCM8, true, true>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM, true, true>>;
+	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<ADPCM_STREAM, true, true>>;
+	ChannelEx::STREAM_STEP_LUT[NOISE][1][1] = &ChannelEx::runStep<&ChannelEx::StreamStep<NOISE, true, true>>;
 
-	ChannelEx::STREAM_INITAL_STEP_LUT[PCM16] = &ChannelEx::StepDecodeSampleInitial<PCM16>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[PCM8] = &ChannelEx::StepDecodeSampleInitial<PCM8>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM] = &ChannelEx::StepDecodeSampleInitial<ADPCM>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM_STREAM] = &ChannelEx::StepDecodeSampleInitial<ADPCM_STREAM>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[NOISE] = &ChannelEx::StepDecodeSampleInitial<NOISE>;
+	ChannelEx::STREAM_INITAL_STEP_LUT[PCM16] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<PCM16>>;
+	ChannelEx::STREAM_INITAL_STEP_LUT[PCM8] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<PCM8>>;
+	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<ADPCM>>;
+	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM_STREAM] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<ADPCM_STREAM>>;
+	ChannelEx::STREAM_INITAL_STEP_LUT[NOISE] = &ChannelEx::runStep<&ChannelEx::StepDecodeSampleInitial<NOISE>>;
 
-	ChannelEx::AEG_STEP_LUT[EG_Attack] = &ChannelEx::AegStep<EG_Attack>;
-	ChannelEx::AEG_STEP_LUT[EG_Decay1] = &ChannelEx::AegStep<EG_Decay1>;
-	ChannelEx::AEG_STEP_LUT[EG_Decay2] = &ChannelEx::AegStep<EG_Decay2>;
-	ChannelEx::AEG_STEP_LUT[EG_Release] = &ChannelEx::AegStep<EG_Release>;
+	ChannelEx::AEG_STEP_LUT[EG_Attack] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Attack>>;
+	ChannelEx::AEG_STEP_LUT[EG_Decay1] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Decay1>>;
+	ChannelEx::AEG_STEP_LUT[EG_Decay2] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Decay2>>;
+	ChannelEx::AEG_STEP_LUT[EG_Release] = &ChannelEx::runStep<&ChannelEx::AegStep<EG_Release>>;
 
-	ChannelEx::FEG_STEP_LUT[EG_Attack] = &ChannelEx::FegStep<EG_Attack>;
-	ChannelEx::FEG_STEP_LUT[EG_Decay1] = &ChannelEx::FegStep<EG_Decay1>;
-	ChannelEx::FEG_STEP_LUT[EG_Decay2] = &ChannelEx::FegStep<EG_Decay2>;
-	ChannelEx::FEG_STEP_LUT[EG_Release] = &ChannelEx::FegStep<EG_Release>;
+	ChannelEx::FEG_STEP_LUT[EG_Attack] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Attack>>;
+	ChannelEx::FEG_STEP_LUT[EG_Decay1] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Decay1>>;
+	ChannelEx::FEG_STEP_LUT[EG_Decay2] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Decay2>>;
+	ChannelEx::FEG_STEP_LUT[EG_Release] = &ChannelEx::runStep<&ChannelEx::FegStep<EG_Release>>;
 
 	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Sawtooth] = &ChannelEx::Lfo::CalcAlfo<LFOType::Sawtooth>;
 	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Square] = &ChannelEx::Lfo::CalcAlfo<LFOType::Square>;
@@ -1549,7 +1535,11 @@ constexpr int CDDA_SIZE = 2352 / 2;
 static s16 cdda_sector[CDDA_SIZE];
 static u32 cdda_index = CDDA_SIZE;
 
+#ifdef FLYCAST_A35_AICA_BATCHED
+void AICA_Sample(bool readCdAudio)
+#else
 void AICA_Sample()
+#endif
 {
 	SampleType mixl,mixr;
 	mixl = 0;
@@ -1564,6 +1554,11 @@ void AICA_Sample()
 	if (cdda_index >= CDDA_SIZE)
 	{
 		cdda_index = 0;
+#ifdef FLYCAST_A35_AICA_BATCHED
+		if (!readCdAudio)
+			std::fill(std::begin(cdda_sector), std::end(cdda_sector), 0);
+		else
+#endif
 		libCore_CDDA_Sector(cdda_sector);
 	}
 	s32 EXTS0L = cdda_sector[cdda_index];
@@ -1714,7 +1709,9 @@ void deserialize(Deserializer& deser)
 		deser >> channel.lfo.counter;
 		deser >> channel.lfo.state;
 		channel.UpdateLFO(true);
-		deser >> channel.enabled;
+		bool enabled;
+		deser >> enabled;
+		channel.setEnabled(enabled);
 		channel.quiet = false;
 	}
 	beep.deserialize(deser);

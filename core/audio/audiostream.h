@@ -63,6 +63,9 @@ private:
 void InitAudio();
 void TermAudio();
 void WriteSample(s16 right, s16 left);
+#if defined(FLYCAST_A35) && defined(USE_OBOE)
+void logOboeBenchmarkAudio();
+#endif
 
 void StartAudioRecording(bool eight_khz);
 u32 RecordAudio(void *buffer, u32 samples);
@@ -76,7 +79,7 @@ class RingBuffer
 	std::atomic_int readCursor { 0 };
 	std::atomic_int writeCursor { 0 };
 
-	u32 readSize() {
+	u32 readSize() const {
 		return (u32)((writeCursor - readCursor + buffer.size()) % buffer.size());
 	}
 	u32 writeSize() {
@@ -84,6 +87,8 @@ class RingBuffer
 	}
 
 public:
+	u32 available() const { return readSize(); }
+
 	bool write(const u8 *data, u32 size)
 	{
 		if (size > writeSize())

@@ -734,7 +734,13 @@ void Emulator::runInternal()
 				}
 			} while (resetRequested);
 		}
+#ifdef FLYCAST_A35_AICA_BATCHED
+		aica::syncPoint(aica::SyncPoint::Lifecycle);
+#endif
 	} catch (...) {
+#ifdef FLYCAST_A35_AICA_BATCHED
+		try { aica::syncPoint(aica::SyncPoint::Lifecycle); } catch (...) { }
+#endif
 		runner.term();
 		throw;
 	}

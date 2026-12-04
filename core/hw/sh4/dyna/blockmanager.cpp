@@ -414,10 +414,22 @@ void bm_WriteBlockMap(const std::string& file)
 		INFO_LOG(DYNAREC, "Writing block map !");
 		for (const auto& [_, block] : blkmap)
 		{
+#if defined(FLYCAST_A35_JIT_MAP) && HOST_CPU == CPU_ARM64
+			fprintf(f, "block: %d:%08X:%p:%d:%d:%d:%u\n", block->BlockType, block->vaddr,
+					CC_RW2RX(block->code), block->host_code_size, block->guest_cycles,
+					block->guest_opcodes, block->relink_offset);
+			for (const auto& op : block->oplist)
+				fprintf(f, "\top: %u:%u:%s\n", op.host_offs, op.guest_offs, op.dissasm().c_str());
+#else
 			fprintf(f, "block: %d:%08X:%p:%d:%d:%d\n", block->BlockType, block->addr, block->code, block->host_code_size, block->guest_cycles, block->guest_opcodes);
 			for(size_t j = 0; j < block->oplist.size(); j++)
 				fprintf(f,"\top: %zd:%d:%s\n", j, block->oplist[j].guest_offs, block->oplist[j].dissasm().c_str());
+#endif
 		}
+#if defined(FLYCAST_A35_JIT_MAP) && HOST_CPU == CPU_ARM64
+		extern void dumpArm64FastmemFaults(FILE *file);
+		dumpArm64FastmemFaults(f);
+#endif
 		fclose(f);
 		INFO_LOG(DYNAREC, "Finished writing block map");
 	}

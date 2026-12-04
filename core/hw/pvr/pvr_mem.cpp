@@ -249,16 +249,20 @@ void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count)
 		YUV_data(data, count);
 }
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+[[gnu::cold]] void TAWriteSQNonPolygon(u32 address, const SQBuffer *sq)
+{
+	const u32 address_w = address & 0x01FFFFE0;
+#else
 void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb)
 {
 	u32 address_w = address & 0x01FFFFE0;
 	const SQBuffer *sq = &sqb[(address >> 5) & 1];
 
 	if (likely(address_w < 0x800000)) //TA poly
-	{
-		ta_vtx_data32(sq);
-	}
-	else if (likely(address_w < 0x1000000)) //Yuv Converter
+		return ta_vtx_data32(sq);
+#endif
+	if (likely(address_w < 0x1000000)) //Yuv Converter
 	{
 		YUV_data(sq, 1);
 	}

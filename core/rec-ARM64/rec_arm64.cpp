@@ -75,6 +75,29 @@ static DynaCode *linkBlockNextStub;
 static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
 
+#ifdef FLYCAST_A35
+static DynaCode *fastBlockDispatch;
+static DynaCode *slowReads[4];
+static DynaCode *slowWrites[4];
+#endif
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+static DynaCode *slowReadToGpr[3][7];
+static DynaCode *slowReadToFpr[8];
+#endif
+
+#ifdef FLYCAST_A35_JIT_MAP
+static u32 fastmemFaults[2][32];
+
+void dumpArm64FastmemFaults(FILE *file)
+{
+	for (unsigned area = 0; area < 32; ++area)
+		if (fastmemFaults[0][area] != 0 || fastmemFaults[1][area] != 0)
+			fprintf(file, "fastmem: %08X:%u:%u\n", area << 24,
+					fastmemFaults[0][area], fastmemFaults[1][area]);
+}
+#endif
+
 static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
 {
 #ifdef TARGET_IPHONE
@@ -265,21 +288,28 @@ public:
 		regalloc.DoAlloc(block);
 
 		// scheduler
-		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Cmp(w1, 0);
+		const Register& cycles = usesCycleRegister() ? w26 : w1;
+		if (!usesCycleRegister())
+			LoadCycleCounter(w1);
 		Label cycles_remaining;
-		B(&cycles_remaining, pl);
+		Tbz(cycles, 31, &cycles_remaining);
 		Mov(w0, block->vaddr);
+		if (usesCycleRegister())
+			Mov(w1, cycles);
 		GenCall(arm64_intc_sched);
-		Mov(w1, w0);
+		Mov(cycles, w0);
 		Bind(&cycles_remaining);
 
-		Sub(w1, w1, block->guest_cycles);
-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Sub(cycles, cycles, block->guest_cycles);
+		if (!usesCycleRegister())
+			StoreCycleCounter(w1);
 
 		for (size_t i = 0; i < block->oplist.size(); i++)
 		{
 			shil_opcode& op  = block->oplist[i];
+#ifdef FLYCAST_A35_JIT_MAP
+			op.host_offs = GetBuffer()->GetCursorOffset();
+#endif
 			regalloc.OpBegin(&op, i);
 
 			switch (op.op)
@@ -423,6 +453,14 @@ public:
 				binaryOp_RRO(&op, &MacroAssembler::Eor, NULL);
 				break;
 			case shop_add:
+#ifdef FLYCAST_A35
+				if (op.rs2.is_imm() && static_cast<s32>(op.rs2._imm) < 0)
+				{
+					Sub(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1),
+							-static_cast<s64>(static_cast<s32>(op.rs2._imm)));
+					break;
+				}
+#endif
 				binaryOp_RRO(&op, NULL, &MacroAssembler::Add);
 				break;
 			case shop_sub:
@@ -800,7 +838,11 @@ public:
 					else
 					{
 						Ldr(x9, sh4_context_mem_operand(&sh4ctx.doSqWrite));
+						if (usesCycleRegister())
+							StoreCycleCounter(w26);
 						Blr(x9);
+						if (usesCycleRegister())
+							LoadCycleCounter(w26);
 					}
 					Bind(&not_sqw);
 				}
@@ -893,11 +935,23 @@ public:
 				break;
 
 			case shop_fsca:
+#ifdef FLYCAST_A35
+				if (op.rs1.is_reg())
+				{
+					Ldr(x1, reinterpret_cast<uintptr_t>(sin_table));
+					Add(x1, x1, Operand(regalloc.MapRegister(op.rs1), UXTH, 3));
+				}
+				else
+				{
+					Ldr(x1, reinterpret_cast<uintptr_t>(&sin_table[static_cast<u16>(op.rs1.imm_value())]));
+				}
+#else
 				Mov(x1, reinterpret_cast<uintptr_t>(&sin_table));
 				if (op.rs1.is_reg())
 					Add(x1, x1, Operand(regalloc.MapRegister(op.rs1), UXTH, 3));
 				else
 					Add(x1, x1, Operand(op.rs1.imm_value() << 3));
+#endif
 				if (regalloc.IsAllocf(op.rd))
 				{
 					Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
@@ -909,38 +963,64 @@ public:
 				}
 				break;
 
-			/* fall back to the canonical implementations for better precision
+#if defined(FLYCAST_A35) && !defined(STRICT_MODE)
+			// Match the canonical operations' double precision and addition order.
+			// The allocator flushes vector operands to the guest context.
 			case shop_fipr:
-				Add(x9, x28, op.rs1.reg_offset());
-				Ld1(v0.V4S(), MemOperand(x9));
-				if (op.rs1._reg != op.rs2._reg)
+			{
+				Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+				Fcvtl(v2.V2D(), v0.V2S());
+				Fcvtl2(v4.V2D(), v0.V4S());
+				if (op.rs1._reg == op.rs2._reg)
 				{
-					Add(x9, x28, op.rs2.reg_offset());
-					Ld1(v1.V4S(), MemOperand(x9));
-					Fmul(v0.V4S(), v0.V4S(), v1.V4S());
+					Fmul(v2.V2D(), v2.V2D(), v2.V2D());
+					Fmul(v4.V2D(), v4.V2D(), v4.V2D());
 				}
 				else
-					Fmul(v0.V4S(), v0.V4S(), v0.V4S());
-				Faddp(v1.V4S(), v0.V4S(), v0.V4S());
-				Faddp(regalloc.MapVRegister(op.rd), v1.V2S());
+				{
+					Ldr(q1, sh4_context_mem_operand(op.rs2._reg));
+					Fcvtl(v3.V2D(), v1.V2S());
+					Fcvtl2(v5.V2D(), v1.V4S());
+					Fmul(v2.V2D(), v2.V2D(), v3.V2D());
+					Fmul(v4.V2D(), v4.V2D(), v5.V2D());
+				}
+				Dup(d3, v2.V2D(), 1);
+				Dup(d5, v4.V2D(), 1);
+				Fadd(d2, d2, d3);
+				Fadd(d2, d2, d4);
+				Fadd(d2, d2, d5);
+				Fcvt(regalloc.MapVRegister(op.rd), d2);
 				break;
+			}
 
 			case shop_ftrv:
-				Add(x9, x28, op.rs1.reg_offset());
-				Ld1(v0.V4S(), MemOperand(x9));
+				Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
 				Add(x9, x28, op.rs2.reg_offset());
-				Ld1(v1.V4S(), MemOperand(x9, 16, PostIndex));
-				Ld1(v2.V4S(), MemOperand(x9, 16, PostIndex));
-				Ld1(v3.V4S(), MemOperand(x9, 16, PostIndex));
-				Ld1(v4.V4S(), MemOperand(x9, 16, PostIndex));
-				Fmul(v5.V4S(), v1.V4S(), s0, 0);
-				Fmla(v5.V4S(), v2.V4S(), s0, 1);
-				Fmla(v5.V4S(), v3.V4S(), s0, 2);
-				Fmla(v5.V4S(), v4.V4S(), s0, 3);
-				Add(x9, x28, op.rd.reg_offset());
-				St1(v5.V4S(), MemOperand(x9));
+				Ldp(q1, q2, MemOperand(x9));
+				Ldp(q3, q4, MemOperand(x9, 32));
+				Fcvtl(v5.V2D(), v0.V2S());
+				Fcvtl2(v6.V2D(), v0.V4S());
+				Fcvtl(v7.V2D(), v1.V2S());
+				Fcvtl2(v16.V2D(), v1.V4S());
+				Fmul(v7.V2D(), v7.V2D(), d5, 0);
+				Fmul(v16.V2D(), v16.V2D(), d5, 0);
+				Fcvtl(v17.V2D(), v2.V2S());
+				Fcvtl2(v18.V2D(), v2.V4S());
+				Fmla(v7.V2D(), v17.V2D(), d5, 1);
+				Fmla(v16.V2D(), v18.V2D(), d5, 1);
+				Fcvtl(v17.V2D(), v3.V2S());
+				Fcvtl2(v18.V2D(), v3.V4S());
+				Fmla(v7.V2D(), v17.V2D(), d6, 0);
+				Fmla(v16.V2D(), v18.V2D(), d6, 0);
+				Fcvtl(v17.V2D(), v4.V2S());
+				Fcvtl2(v18.V2D(), v4.V4S());
+				Fmla(v7.V2D(), v17.V2D(), d6, 1);
+				Fmla(v16.V2D(), v18.V2D(), d6, 1);
+				Fcvtn(v0.V2S(), v7.V2D());
+				Fcvtn2(v0.V4S(), v16.V2D());
+				Str(q0, sh4_context_mem_operand(op.rd._reg));
 				break;
-			*/
+#endif
 
 			case shop_frswap:
 				Add(x9, x28, op.rs1.reg_offset());
@@ -1098,6 +1178,14 @@ public:
 	void GenReadMemorySlow(u32 size)
 	{
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+#ifdef FLYCAST_A35_REGISTER_CYCLES
+		if (usesCycleRegister())
+		{
+			GenCall(slowReads[31 - __builtin_clz(size)]);
+			EnsureCodeSize(start_instruction, read_memory_rewrite_size);
+			return;
+		}
+#endif
 
 		switch (size)
 		{
@@ -1127,6 +1215,14 @@ public:
 	void GenWriteMemorySlow(u32 size)
 	{
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
+#ifdef FLYCAST_A35_REGISTER_CYCLES
+		if (usesCycleRegister())
+		{
+			GenCall(slowWrites[31 - __builtin_clz(size)]);
+			EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+			return;
+		}
+#endif
 
 		switch (size)
 		{
@@ -1154,6 +1250,34 @@ public:
 		}
 		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
 	}
+
+#ifdef FLYCAST_A35
+	void RewriteCompactMemoryAccess(bool read, u32 size, bool storeQueue, unsigned addressRegister,
+			unsigned resultRegister, bool floatResult)
+	{
+		// The faulting instruction and its address mask give us two slots.
+		const u32 index = 31 - __builtin_clz(size);
+		auto *target = read ? slowReads[index] : slowWrites[index];
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (read && floatResult)
+			target = slowReadToFpr[resultRegister - 8];
+		else if (read && resultRegister != 0)
+			target = slowReadToGpr[index][resultRegister - 19];
+#endif
+		if (storeQueue)
+			target = size == 4 ? writeStoreQueue32 : writeStoreQueue64;
+		if (addressRegister == 0)
+		{
+			GenCall(target);
+			Nop();
+		}
+		else
+		{
+			Mov(w0, Register(addressRegister, 32));
+			GenCall(target);
+		}
+	}
+#endif
 
 	void Mov_2ops(const Register& rd, uint64_t imm)
 	{
@@ -1209,16 +1333,48 @@ public:
 				// if (*jdyn == 0)
 				//   next_pc = branch_pc_value;
 
-				if (block->has_jcond)
+			Label branch_not_taken;
+#ifdef FLYCAST_A35
+			// A delayed branch already saved T in w29 before its delay slot.
+			const Register& condition = block->has_jcond ? w29 : w11;
+			if (!block->has_jcond)
+				Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
+			if (block->pBranchBlock != nullptr && block->pNextBlock != nullptr)
+			{
+				const ptrdiff_t from = GetBuffer()->GetCursorOffset();
+				const ptrdiff_t to = reinterpret_cast<const u8 *>(block->pBranchBlock->code)
+						- GetBuffer()->GetStartAddress<const u8 *>();
+				if (to - from >= -32768 && to - from < 32768)
+				{
+					auto *start = GetCursorAddress<Instruction *>();
+					Label target;
+					BindToOffset(&target, to);
+					if ((block->BlockType & 1) != 0)
+						Tbnz(condition, 0, &target);
+					else
+						Tbz(condition, 0, &target);
+					GenBranch((DynaCode *)block->pNextBlock->code);
+					// Keep the full patch site available if a successor is invalidated.
+					EnsureCodeSize(start, 9);
+					break;
+				}
+			}
+#endif
+			if ((block->BlockType & 1) != 0)
+				Tbz(condition, 0, &branch_not_taken);
+			else
+				Tbnz(condition, 0, &branch_not_taken);
+#else
+			if (block->has_jcond)
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
 				else
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
 
 				Cmp(w11, block->BlockType & 1);
 
-				Label branch_not_taken;
-
 				B(ne, &branch_not_taken);
+#endif
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{
@@ -1285,6 +1441,9 @@ public:
 			// next_pc = *jdyn;
 
 			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+#ifdef FLYCAST_A35
+			GenBranch(!mmu_enabled() && sh4ctx.CpuRunning ? fastBlockDispatch : arm64_no_update);
+#else
 			if (!mmu_enabled() && sh4ctx.CpuRunning)
 			{
 				ptrdiff_t start = GetBuffer()->GetCursorOffset();
@@ -1305,6 +1464,7 @@ public:
 				for (int i = 0 ; i < 5; i++)
 					Nop();
 			}
+#endif
 
 			break;
 
@@ -1374,6 +1534,9 @@ public:
 
 	void GenMainloop()
 	{
+		const int callLinkOffset = 160;
+		const int extraFrameSize = usesCycleRegister() ? 16 : 0;
+		const int stackFrameSize = callLinkOffset + extraFrameSize;
 		Label no_update;
 		Label intc_sched;
 		Label end_mainloop;
@@ -1407,37 +1570,37 @@ public:
 		unwinder.start(codeBuffer.getBase());
 
 		// Save registers
-		Stp(x19, x20, MemOperand(sp, -160, PreIndex));
-		unwinder.allocStack(0, 160);
-		unwinder.saveReg(0, x19, 160);
-		unwinder.saveReg(0, x20, 152);
+		Stp(x19, x20, MemOperand(sp, -stackFrameSize, PreIndex));
+		unwinder.allocStack(0, stackFrameSize);
+		unwinder.saveReg(0, x19, extraFrameSize + 160);
+		unwinder.saveReg(0, x20, extraFrameSize + 152);
 		Stp(x21, x22, MemOperand(sp, 16));
-		unwinder.saveReg(0, x21, 144);
-		unwinder.saveReg(0, x22, 136);
+		unwinder.saveReg(0, x21, extraFrameSize + 144);
+		unwinder.saveReg(0, x22, extraFrameSize + 136);
 		Stp(x23, x24, MemOperand(sp, 32));
-		unwinder.saveReg(0, x23, 128);
-		unwinder.saveReg(0, x24, 120);
+		unwinder.saveReg(0, x23, extraFrameSize + 128);
+		unwinder.saveReg(0, x24, extraFrameSize + 120);
 		Stp(x25, x26, MemOperand(sp, 48));
-		unwinder.saveReg(0, x25, 112);
-		unwinder.saveReg(0, x26, 104);
+		unwinder.saveReg(0, x25, extraFrameSize + 112);
+		unwinder.saveReg(0, x26, extraFrameSize + 104);
 		Stp(x27, x28, MemOperand(sp, 64));
-		unwinder.saveReg(0, x27, 96);
-		unwinder.saveReg(0, x28, 88);
+		unwinder.saveReg(0, x27, extraFrameSize + 96);
+		unwinder.saveReg(0, x28, extraFrameSize + 88);
 		Stp(d14, d15, MemOperand(sp, 80));
-		unwinder.saveReg(0, d14, 80);
-		unwinder.saveReg(0, d15, 72);
+		unwinder.saveReg(0, d14, extraFrameSize + 80);
+		unwinder.saveReg(0, d15, extraFrameSize + 72);
 		Stp(d8, d9, MemOperand(sp, 96));
-		unwinder.saveReg(0, d8, 64);
-		unwinder.saveReg(0, d9, 56);
+		unwinder.saveReg(0, d8, extraFrameSize + 64);
+		unwinder.saveReg(0, d9, extraFrameSize + 56);
 		Stp(d10, d11, MemOperand(sp, 112));
-		unwinder.saveReg(0, d10, 48);
-		unwinder.saveReg(0, d11, 40);
+		unwinder.saveReg(0, d10, extraFrameSize + 48);
+		unwinder.saveReg(0, d11, extraFrameSize + 40);
 		Stp(d12, d13, MemOperand(sp, 128));
-		unwinder.saveReg(0, d12, 32);
-		unwinder.saveReg(0, d13, 24);
+		unwinder.saveReg(0, d12, extraFrameSize + 32);
+		unwinder.saveReg(0, d13, extraFrameSize + 24);
 		Stp(x29, x30, MemOperand(sp, 144));
-		unwinder.saveReg(0, x29, 16);
-		unwinder.saveReg(0, x30, 8);
+		unwinder.saveReg(0, x29, extraFrameSize + 16);
+		unwinder.saveReg(0, x30, extraFrameSize + 8);
 
 		Sub(x0, x0, sizeof(Sh4Context));
 		Label reenterLabel;
@@ -1459,6 +1622,11 @@ public:
 		{
 			// Use x28 as sh4 context pointer
 			Mov(x28, x0);
+#ifdef FLYCAST_A35
+			Add(x27, x28, sizeof(Sh4Context)); // base of the flat guest memory mapping
+#endif
+			if (usesCycleRegister())
+				LoadCycleCounter(w26);
 		}
 		Label do_interrupts;
 
@@ -1472,9 +1640,16 @@ public:
 
 		Ldr(w0, MemOperand(x28, offsetof(Sh4Context, CpuRunning)));
 		Cbz(w0, &end_mainloop);
+#ifdef FLYCAST_A35
+		fastBlockDispatch = GetCursorAddress<DynaCode *>();
+#endif
 		if (!mmu_enabled())
 		{
+#ifdef FLYCAST_A35
+			Ldr(x2, reinterpret_cast<uintptr_t>(&sh4ctx) - offsetof(Sh4RCB, cntx));
+#else
 			Sub(x2, x28, offsetof(Sh4RCB, cntx));
+#endif
 			if (RAM_SIZE == 32_MB)
 				Ubfx(w1, w29, 1, 24);	// 24+1 bits: 32 MB
 			else if (RAM_SIZE == 16_MB)
@@ -1491,6 +1666,8 @@ public:
 		Br(x0);
 
 		Bind(&end_mainloop);
+		if (usesCycleRegister())
+			StoreCycleCounter(w26);
 		if (mmu_enabled())
 			// Pop context
 			Add(sp, sp, 16);
@@ -1504,7 +1681,7 @@ public:
 		Ldp(x25, x26, MemOperand(sp, 48));
 		Ldp(x23, x24, MemOperand(sp, 32));
 		Ldp(x21, x22, MemOperand(sp, 16));
-		Ldp(x19, x20, MemOperand(sp, 160, PostIndex));
+		Ldp(x19, x20, MemOperand(sp, stackFrameSize, PostIndex));
 		Ret();
 
 		//
@@ -1515,14 +1692,34 @@ public:
 		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
 		// Add timeslice to cycle counter
 		Add(w1, w1, SH4_TIMESLICE);
-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		if (usesCycleRegister())
+			Mov(w26, w1);
+		else
+			StoreCycleCounter(w1);
 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.CpuRunning));
 		Cbz(w0, &end_mainloop);
+#ifdef FLYCAST_A35
+		// Most slices have neither a due event nor a pending interrupt. In
+		// that case UpdateSystem_INTC only subtracts the slice from the timer.
+		Label updateInterrupts;
+		Ldr(w2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
+		Subs(w2, w2, SH4_TIMESLICE);
+		B(mi, &updateInterrupts);
+		Ldr(w3, sh4_context_mem_operand(&sh4ctx.interrupt_pend));
+		Cbnz(w3, &updateInterrupts);
+		Str(w2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
+		Mov(w0, w1);
+		Ret();
+		Bind(&updateInterrupts);
+#endif
 		Mov(x29, lr);				// Save link register in case we return
 		GenCallRuntime(UpdateSystem_INTC);
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
-		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		if (usesCycleRegister())
+			Mov(w0, w26);
+		else
+			LoadCycleCounter(w0);
 		Ret();
 
 		Bind(&do_interrupts);
@@ -1599,11 +1796,16 @@ public:
 		Br(x0);
 
 		// Store Queue write handlers
+		Label writeMemory32;
+		Label writeMemory64;
 		Label writeStoreQueue32Label;
 		Bind(&writeStoreQueue32Label);
 		Lsr(x7, x0, 26);
 		Cmp(x7, 0x38);
-		GenBranchRuntime(addrspace::write32, Condition::ne);
+		if (usesCycleRegister())
+			B(ne, &writeMemory32);
+		else
+			GenBranchRuntime(addrspace::write32, Condition::ne);
 		And(x0, x0, 0x3f);
 		Str(w1, MemOperand(x28, x0));
 		Ret();
@@ -1612,11 +1814,63 @@ public:
 		Bind(&writeStoreQueue64Label);
 		Lsr(x7, x0, 26);
 		Cmp(x7, 0x38);
-		GenBranchRuntime(addrspace::write64, Condition::ne);
+		if (usesCycleRegister())
+			B(ne, &writeMemory64);
+		else
+			GenBranchRuntime(addrspace::write64, Condition::ne);
 		And(x0, x0, 0x3f);
 		Str(x1, MemOperand(x28, x0));
 		Ret();
 
+#ifdef FLYCAST_A35
+		const auto memoryStub = [this, callLinkOffset](auto handler, u32 narrowTo = 0,
+			const Register& gpr = vixl::aarch64::NoReg, const VRegister& fpr = NoVReg)
+		{
+			auto *stub = GetCursorAddress<DynaCode *>();
+			if (narrowTo == 8)
+				Uxtb(w1, w1);
+			else if (narrowTo == 16)
+				Uxth(w1, w1);
+			if (usesCycleRegister())
+			{
+				Str(lr, MemOperand(sp, callLinkOffset));
+				GenCallRuntime(handler);
+				if (gpr.IsValid())
+					Mov(gpr, w0);
+				if (fpr.IsValid())
+					Fmov(fpr, w0);
+				Ldr(lr, MemOperand(sp, callLinkOffset));
+				Ret();
+			}
+			else
+				GenBranchRuntime(handler);
+			return stub;
+		};
+		slowReads[0] = memoryStub(addrspace::read8SX32);
+		slowReads[1] = memoryStub(addrspace::read16SX32);
+		slowReads[2] = memoryStub(addrspace::read32);
+		slowReads[3] = memoryStub(addrspace::read64);
+		slowWrites[0] = memoryStub(addrspace::write8, 8);
+		slowWrites[1] = memoryStub(addrspace::write16, 16);
+		Bind(&writeMemory32);
+		slowWrites[2] = memoryStub(addrspace::write32);
+		Bind(&writeMemory64);
+		slowWrites[3] = memoryStub(addrspace::write64);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (usesCycleRegister())
+		{
+			for (unsigned i = 0; i < 7; ++i)
+			{
+				const Register result(19 + i, 32);
+				slowReadToGpr[0][i] = memoryStub(addrspace::read8SX32, 0, result);
+				slowReadToGpr[1][i] = memoryStub(addrspace::read16SX32, 0, result);
+				slowReadToGpr[2][i] = memoryStub(addrspace::read32, 0, result);
+			}
+			for (unsigned i = 0; i < 8; ++i)
+				slowReadToFpr[i] = memoryStub(addrspace::read32, 0, vixl::aarch64::NoReg, VRegister(8 + i, 32));
+		}
+#endif
+#endif
 		FinalizeCode();
 		codeBuffer.advance(GetBuffer()->GetSizeInBytes());
 
@@ -1647,12 +1901,24 @@ public:
 	}
 
 private:
+	void LoadCycleCounter(const Register& to)
+	{
+		Ldr(to, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
+	void StoreCycleCounter(const Register& from)
+	{
+		Str(from, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
 	// Runtime branches/calls need to be adjusted if rx space is different to rw space.
 	// Therefore can't mix GenBranch with GenBranchRuntime!
 
 	template <typename R, typename... P>
 	void GenCallRuntime(R (*function)(P...))
 	{
+		if (usesCycleRegister())
+			StoreCycleCounter(w26);
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
 		verify((offset & 3) == 0);
 		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
@@ -1666,6 +1932,8 @@ private:
 			BindToOffset(&function_label, offset);
 			Bl(&function_label);
 		}
+		if (usesCycleRegister())
+			LoadCycleCounter(w26);
 	}
 
 	void GenCall(DynaCode *function)
@@ -1751,11 +2019,33 @@ private:
 		if (GenReadMemoryImmediate(op))
 			return;
 
-		GenMemAddr(op, &w0);
-		genMmuLookup(op, 0);
-
-		if (!optimise || !GenReadMemoryFast(op, opid))
-			GenReadMemorySlow(op.size);
+#ifdef FLYCAST_A35
+		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled())
+		{
+			// A register-only address can feed the fastmem mask directly.
+			const Register& address = GenMemAddr(op);
+#ifdef FLYCAST_A35_FIGHT_JIT
+			if (usesCycleRegister() && op.size < 8 && regalloc.IsAllocg(op.rd))
+			{
+				GenReadMemoryFast(op, opid, address.X(), regalloc.MapRegister(op.rd));
+				return;
+			}
+			if (usesCycleRegister() && op.size == 4 && regalloc.IsAllocf(op.rd))
+			{
+				GenReadMemoryFast(op, opid, address.X(), w0, regalloc.MapVRegister(op.rd));
+				return;
+			}
+#endif
+			GenReadMemoryFast(op, opid, address.X());
+		}
+		else
+#endif
+		{
+			GenMemAddr(op, &w0);
+			genMmuLookup(op, 0);
+			if (!optimise || !GenReadMemoryFast(op, opid))
+				GenReadMemorySlow(op.size);
+		}
 
 		if (op.size < 8)
 			host_reg_to_shil_param(op.rd, w0);
@@ -1892,7 +2182,8 @@ private:
 		return true;
 	}
 
-	bool GenReadMemoryFast(const shil_opcode& op, size_t opid)
+	bool GenReadMemoryFast(const shil_opcode& op, size_t opid, const Register& guestAddress = x0,
+			const Register& result = w0, const VRegister& floatResult = NoVReg)
 	{
 		// Direct memory access. Need to handle SIGSEGV and rewrite block as needed. See rewrite()
 		if (!addrspace::virtmemEnabled())
@@ -1900,30 +2191,31 @@ private:
 
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
-		// WARNING: the rewrite code relies on having 2 ops before the memory access
-		// Update rewrite (and perhaps read_memory_rewrite_size) if adding or removing code
-		Ubfx(x1, x0, 0, 29);
-		Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
+		const auto address = GenFastMemoryAddress(x1, guestAddress);
 
 		switch (op.size)
 		{
 		case 1:
-			Ldrsb(w0, MemOperand(x28, x1));
+			Ldrsb(result, address);
 			break;
 
 		case 2:
-			Ldrsh(w0, MemOperand(x28, x1));
+			Ldrsh(result, address);
 			break;
 
 		case 4:
-			Ldr(w0, MemOperand(x28, x1));
+			if (floatResult.IsValid())
+				Ldr(floatResult, address);
+			else
+				Ldr(result, address);
 			break;
 
 		case 8:
-			Ldr(x0, MemOperand(x28, x1));
+			Ldr(x0, address);
 			break;
 		}
-		EnsureCodeSize(start_instruction, read_memory_rewrite_size);
+		if (!address.GetBaseRegister().Is(x27))
+			EnsureCodeSize(start_instruction, read_memory_rewrite_size);
 
 		return true;
 	}
@@ -2042,32 +2334,43 @@ private:
 
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
-		// WARNING: the rewrite code relies on having 2 ops before the memory access
-		// Update rewrite (and perhaps write_memory_rewrite_size) if adding or removing code
-		Ubfx(x7, x0, 0, 29);
-		Add(x7, x7, sizeof(Sh4Context), LeaveFlags);
+		const auto address = GenFastMemoryAddress(x7);
 
 		switch(op.size)
 		{
 		case 1:
-			Strb(w1, MemOperand(x28, x7));
+			Strb(w1, address);
 			break;
 
 		case 2:
-			Strh(w1, MemOperand(x28, x7));
+			Strh(w1, address);
 			break;
 
 		case 4:
-			Str(w1, MemOperand(x28, x7));
+			Str(w1, address);
 			break;
 
 		case 8:
-			Str(x1, MemOperand(x28, x7));
+			Str(x1, address);
 			break;
 		}
-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+		if (!address.GetBaseRegister().Is(x27))
+			EnsureCodeSize(start_instruction, write_memory_rewrite_size);
 
 		return true;
+	}
+
+	MemOperand GenFastMemoryAddress(const Register& offset, const Register& guestAddress = x0)
+	{
+		// The rewriter uses the faulting instruction's base register to find
+		// the beginning of the patch site. Keep this instruction count in sync.
+		Ubfx(offset, guestAddress, 0, 29);
+#ifdef FLYCAST_A35
+		if (!mmu_enabled())
+			return MemOperand(x27, offset);
+#endif
+		Add(offset, offset, sizeof(Sh4Context), LeaveFlags);
+		return MemOperand(x28, offset);
 	}
 
 	void EnsureCodeSize(Instruction *start_instruction, int code_size)
@@ -2395,14 +2698,42 @@ public:
 				break;
 			}
 		}
+		const bool floatLoad = masked == 0xBC606800;
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (floatLoad)
+		{
+			found = true;
+			is_read = true;
+			size = 4;
+		}
+#endif
 		verify(found);
 
-		// Skip the preceding ops (add, ubfx)
-		u32 *code_rewrite = code_ptr - 2;
+#ifdef FLYCAST_A35_JIT_MAP
+		const uintptr_t flatBase = reinterpret_cast<uintptr_t>(sh4ctx) + sizeof(Sh4Context);
+		const uintptr_t offset = reinterpret_cast<uintptr_t>(faultAddress) - flatBase;
+		if (offset < (1u << 29))
+			++fastmemFaults[!is_read][offset >> 24];
+#endif
+		bool compact = false;
+#ifdef FLYCAST_A35
+		compact = reinterpret_cast<const Instruction *>(code_ptr)->GetRn() == x27.GetCode();
+#endif
+		u32 *code_rewrite = code_ptr - (compact ? 1 : 2);
 		Arm64Assembler *assembler = new Arm64Assembler(*sh4ctx, *codeBuffer, code_rewrite);
+		const bool storeQueue = !is_read && size >= 4 && (context.x0 >> 26) == 0x38;
+#ifdef FLYCAST_A35
+		if (compact)
+		{
+			const unsigned addressRegister = is_read ? reinterpret_cast<const Instruction *>(code_rewrite)->GetRn() : 0;
+			const unsigned resultRegister = reinterpret_cast<const Instruction *>(code_ptr)->GetRt();
+			assembler->RewriteCompactMemoryAccess(is_read, size, storeQueue, addressRegister, resultRegister, floatLoad);
+		}
+		else
+#endif
 		if (is_read)
 			assembler->GenReadMemorySlow(size);
-		else if (!is_read && size >= 4 && (context.x0 >> 26) == 0x38)
+		else if (storeQueue)
 			assembler->GenWriteStoreQueue(size);
 		else
 			assembler->GenWriteMemorySlow(size);

@@ -7,11 +7,139 @@
 #include "hw/sh4/sh4_sched.h"
 #include "hw/arm7/arm7.h"
 #include "hw/arm7/arm_mem.h"
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+#include <android/log.h>
+#endif
+#ifdef FLYCAST_A35_AICA_BATCHED
+#ifdef FLYCAST_A35_AICA_DEFERRED
+#include "aica_command_queue.h"
+#else
+#include "aica_batch.h"
+#endif
+#include "cfg/option.h"
+#include "hw/gdrom/gdromv3.h"
+#include <memory>
+#endif
+#ifdef FLYCAST_A35_AICA_WORKER
+#include "oslib/oslib.h"
+#include <exception>
+#include <memory>
+#endif
 
 namespace aica
 {
 
 #define SH4_IRQ_BIT (1 << (holly_SPU_IRQ & 31))
+
+#ifdef FLYCAST_A35_AICA_BATCHED
+static constexpr u32 Sh4SoftwareIrq = 1u << 5;
+#ifdef FLYCAST_A35_AICA_DEFERRED
+enum class WorkerMode { SynchronousWrites, DeferredWrites, DeferredNoVblank, DeferredSpin };
+static std::unique_ptr<AicaCommandQueue> aicaBatch;
+static WorkerMode workerMode;
+static bool workerConfigured;
+#else
+static std::unique_ptr<AicaBatch> aicaBatch;
+#endif
+static thread_local bool onBatchWorker;
+static std::atomic_bool batchIrqRequested;
+static bool batchDisabledForIrq;
+static bool batchHasWork;
+static u64 batchIrqFallbacks;
+static u64 synchronousSamples;
+static u64 batchJoins[static_cast<unsigned>(SyncPoint::Count)];
+static void joinBatch();
+#endif
+
+#ifdef FLYCAST_A35_AICA_PROBE
+static u64 syncPoints[static_cast<unsigned>(SyncPoint::Count)];
+static u64 aicaTicks;
+static u64 aicaIrqRaises;
+static u64 aicaIrqEnabled;
+static u64 writesOnDistinctTicks;
+static u64 lastWriteTick;
+static u64 boundariesOnDistinctTicks;
+static u64 lastBoundaryTick;
+#endif
+
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+void syncPoint(SyncPoint point)
+{
+#ifdef FLYCAST_A35_AICA_BATCHED
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	if (point == SyncPoint::Vblank && workerMode >= WorkerMode::DeferredNoVblank)
+		return;
+#endif
+	if (batchHasWork)
+	{
+		++batchJoins[static_cast<unsigned>(point)];
+		joinBatch();
+	}
+#endif
+#ifdef FLYCAST_A35_AICA_PROBE
+	++syncPoints[static_cast<unsigned>(point)];
+	if (aicaTicks != lastBoundaryTick)
+	{
+		++boundariesOnDistinctTicks;
+		lastBoundaryTick = aicaTicks;
+	}
+	if (point == SyncPoint::RamWrite && aicaTicks != lastWriteTick)
+	{
+		++writesOnDistinctTicks;
+		lastWriteTick = aicaTicks;
+	}
+#endif
+}
+
+#ifdef FLYCAST_A35_AICA_DEFERRED
+bool deferWrite(u32 address, u32 value, u32 width, SyncPoint point)
+{
+	if (!batchHasWork || workerMode < WorkerMode::DeferredWrites)
+		return false;
+	aicaBatch->write(point == SyncPoint::RegisterWrite ? AicaCommandQueue::Write::Register : AicaCommandQueue::Write::Ram,
+			address, value, width);
+	return true;
+}
+#endif
+
+void logSyncPoints()
+{
+#ifdef FLYCAST_A35_AICA_PROBE
+	const auto count = [](SyncPoint point) { return static_cast<unsigned long long>(syncPoints[static_cast<unsigned>(point)]); };
+	__android_log_print(ANDROID_LOG_INFO, "FlycastAica",
+			"reg_read=%llu reg_write=%llu ram_read=%llu ram_write=%llu dma=%llu vblank=%llu ticks=%llu irq_raise=%llu irq_enabled_ticks=%llu write_tick=%llu boundary_tick=%llu irq_mask=%u",
+			count(SyncPoint::RegisterRead), count(SyncPoint::RegisterWrite), count(SyncPoint::RamRead),
+			count(SyncPoint::RamWrite), count(SyncPoint::Dma), count(SyncPoint::Vblank),
+			(unsigned long long)aicaTicks, (unsigned long long)aicaIrqRaises, (unsigned long long)aicaIrqEnabled,
+			(unsigned long long)writesOnDistinctTicks, (unsigned long long)boundariesOnDistinctTicks, MCIEB->full);
+#endif
+#ifdef FLYCAST_A35_AICA_BATCHED
+	if (aicaBatch != nullptr)
+	{
+		const auto count = [](SyncPoint point) { return static_cast<unsigned long long>(batchJoins[static_cast<unsigned>(point)]); };
+#ifdef FLYCAST_A35_AICA_DEFERRED
+		__android_log_print(ANDROID_LOG_INFO, "FlycastAicaBatch",
+				"samples=%llu batches=%llu joins=%llu waits=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu write_joins=%llu vblank_joins=%llu writes=%llu wait_ns=%llu work_ns=%llu wake_ns=%llu wakes=%llu pending=%llu emu_nice=%d worker_nice=%d",
+				(unsigned long long)aicaBatch->sampleCount(), (unsigned long long)aicaBatch->publishedRanges,
+				(unsigned long long)aicaBatch->joinsWithWork, (unsigned long long)aicaBatch->blockedJoins,
+				(unsigned long long)synchronousSamples, (unsigned long long)batchIrqFallbacks,
+				count(SyncPoint::RamRead), count(SyncPoint::RamWrite), count(SyncPoint::Vblank),
+				(unsigned long long)aicaBatch->postedWrites, (unsigned long long)aicaBatch->joinWaitNs,
+				(unsigned long long)aicaBatch->workerOverlapNs(), (unsigned long long)aicaBatch->parkedWakeNs(),
+				(unsigned long long)aicaBatch->parkedWakes(), (unsigned long long)aicaBatch->backlog(),
+				aicaBatch->producerNice, aicaBatch->workerNice());
+#else
+		__android_log_print(ANDROID_LOG_INFO, "FlycastAicaBatch",
+				"samples=%llu batches=%llu joins=%llu waits=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu write_joins=%llu vblank_joins=%llu",
+				(unsigned long long)aicaBatch->postedSamples, (unsigned long long)aicaBatch->postedBatches,
+				(unsigned long long)aicaBatch->joinsWithWork, (unsigned long long)aicaBatch->blockedJoins,
+				(unsigned long long)synchronousSamples, (unsigned long long)batchIrqFallbacks,
+				count(SyncPoint::RamRead), count(SyncPoint::RamWrite), count(SyncPoint::Vblank));
+#endif
+	}
+#endif
+}
+#endif
 
 std::deque<u8> midiSendBuffer;
 
@@ -65,11 +193,24 @@ static void update_arm_interrupts()
 static bool UpdateSh4Ints()
 {
 	u32 p_ints = MCIEB->full & MCIPD->full;
+#ifdef FLYCAST_A35_AICA_BATCHED
+	if (onBatchWorker)
+	{
+		if (p_ints != 0 || (MCIEB->full & ~Sh4SoftwareIrq) != 0)
+			batchIrqRequested.store(true, std::memory_order_release);
+		return p_ints != 0;
+	}
+#endif
 	if (p_ints)
 	{
 		if ((SB_ISTEXT & SH4_IRQ_BIT) == 0)
+		{
+#ifdef FLYCAST_A35_AICA_PROBE
+			++aicaIrqRaises;
+#endif
 			// if no interrupt is already pending then raise one
 			asic_RaiseInterrupt(holly_SPU_IRQ);
+		}
 		return true;
 	}
 	else
@@ -80,13 +221,112 @@ static bool UpdateSh4Ints()
 	}
 }
 
+#ifdef FLYCAST_A35_AICA_BATCHED
+static void joinBatch()
+{
+	if (!batchHasWork)
+		return;
+	batchHasWork = false;
+	aicaBatch->join();
+	if (batchIrqRequested.load(std::memory_order_acquire))
+	{
+		batchIrqRequested.store(false, std::memory_order_relaxed);
+		// Keep interrupt delivery synchronous once the game produces an SH4 IRQ.
+		batchDisabledForIrq = true;
+		++batchIrqFallbacks;
+		UpdateSh4Ints();
+	}
+}
+#endif
+
 AicaTimer timers[3];
 int aica_schid = -1;
 constexpr int AICA_TICK = 4535;		// 44.1 KHz
 
+#ifdef FLYCAST_A35_AICA_WORKER
+class AicaWorker
+{
+public:
+	AicaWorker() : worker([this] {
+		ThreadName name("Flycast-aica");
+		for (;;)
+		{
+			workReady.Wait();
+			if (stopping)
+				return;
+			try {
+				arm::run(1);
+			} catch (...) {
+				failure = std::current_exception();
+			}
+			workDone.Set();
+		}
+	}) {}
+
+	~AicaWorker()
+	{
+		stopping = true;
+		workReady.Set();
+		worker.join();
+	}
+
+	void runSample()
+	{
+		failure = nullptr;
+		workReady.Set();
+		// The next SH4 interrupt check observes the ARM7 and AICA changes.
+		workDone.Wait();
+		if (failure)
+			std::rethrow_exception(failure);
+	}
+
+private:
+	cResetEvent workReady;
+	cResetEvent workDone;
+	bool stopping = false;
+	std::exception_ptr failure;
+	std::thread worker;
+};
+
+static std::unique_ptr<AicaWorker> aicaWorker;
+#endif
+
 static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 {
+#ifdef FLYCAST_A35_AICA_PROBE
+	++aicaTicks;
+	aicaIrqEnabled += MCIEB->full != 0;
+#endif
+#ifdef FLYCAST_A35_AICA_BATCHED
+	if (batchHasWork && batchIrqRequested.load(std::memory_order_acquire))
+		joinBatch();
+	if (!batchHasWork && (MCIEB->full & ~Sh4SoftwareIrq) != 0)
+		batchDisabledForIrq = true;
+	// This experiment targets the measured DOA2 game. CDDA sector reads and
+	// rollback remain on the emulation thread.
+	if (aicaBatch != nullptr && !batchDisabledForIrq && !config::GGPOEnable && !config::VmuSound
+			&& cdda.status != cdda_t::Playing && settings.content.gameId == "RDC-0140")
+	{
+#ifdef FLYCAST_A35_AICA_DEFERRED
+		if (!workerConfigured)
+		{
+			workerMode = static_cast<WorkerMode>(std::clamp<int>(config::AicaWorkerMode, 0, 3));
+			aicaBatch->configure(workerMode == WorkerMode::DeferredSpin ? 80 : 0);
+			workerConfigured = true;
+		}
+#endif
+		batchHasWork = true;
+		aicaBatch->addSample();
+		return AICA_TICK;
+	}
+	joinBatch();
+	++synchronousSamples;
+#endif
+#ifdef FLYCAST_A35_AICA_WORKER
+	aicaWorker->runSample();
+#else
 	arm::run(1);
+#endif
 
 	return AICA_TICK;
 }
@@ -101,7 +341,11 @@ void timeStep()
 	SCIPD->SAMPLE_DONE = 1;
 	MCIPD->SAMPLE_DONE = 1;
 
+#ifdef FLYCAST_A35_AICA_BATCHED
+	sgc::AICA_Sample(!onBatchWorker);
+#else
 	sgc::AICA_Sample();
+#endif
 
 	//Make sure sh4/arm interrupt system is up to date
 	update_arm_interrupts();
@@ -254,10 +498,53 @@ void init()
 	if (aica_schid == -1)
 		aica_schid = sh4_sched_register(0, &AicaUpdate);
 	arm::init();
+#ifdef FLYCAST_A35_AICA_BATCHED
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	aicaBatch = std::make_unique<AicaCommandQueue>([](u32 samples) {
+		onBatchWorker = true;
+		arm::run(samples);
+	}, [](AicaCommandQueue::Write kind, u32 address, u32 value, u32 width) {
+		if (kind == AicaCommandQueue::Write::Register)
+		{
+			switch (width)
+			{
+			case 1: writeAicaReg(address, static_cast<u8>(value)); break;
+			case 2: writeAicaReg(address, static_cast<u16>(value)); break;
+			case 4: writeAicaReg(address, value); break;
+			}
+		}
+		else
+		{
+			address &= ARAM_MASK;
+			switch (width)
+			{
+			case 1: WriteMemArr(&aica_ram[0], address, static_cast<u8>(value)); break;
+			case 2: WriteMemArr(&aica_ram[0], address, static_cast<u16>(value)); break;
+			case 4: WriteMemArr(&aica_ram[0], address, value); break;
+			}
+		}
+	});
+#else
+	aicaBatch = std::make_unique<AicaBatch>([](u32 samples) {
+		onBatchWorker = true;
+		arm::run(samples);
+	});
+#endif
+#endif
+#ifdef FLYCAST_A35_AICA_WORKER
+	aicaWorker = std::make_unique<AicaWorker>();
+#endif
 }
 
 void reset(bool hard)
 {
+#ifdef FLYCAST_A35_AICA_BATCHED
+	joinBatch();
+	batchDisabledForIrq = false;
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	workerConfigured = false;
+#endif
+#endif
 	if (hard)
 	{
 		initMem();
@@ -273,6 +560,13 @@ void reset(bool hard)
 
 void term()
 {
+#ifdef FLYCAST_A35_AICA_BATCHED
+	joinBatch();
+	aicaBatch.reset();
+#endif
+#ifdef FLYCAST_A35_AICA_WORKER
+	aicaWorker.reset();
+#endif
 	arm::term();
 	sgc::term();
 	termMem();

@@ -26,6 +26,9 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#ifdef FLYCAST_A35
+#include "audio_stretch.h"
+#endif
 
 class OboeBackend : AudioBackend
 {
@@ -42,15 +45,32 @@ class OboeBackend : AudioBackend
 
 		oboe::DataCallbackResult onAudioReady(oboe::AudioStream *audioStream, void *audioData, int32_t numFrames) override
 		{
+#ifdef FLYCAST_A35
+			outputFrames.fetch_add(numFrames, std::memory_order_relaxed);
+			if (stretchEnabled.load(std::memory_order_relaxed))
+				silentFrames.fetch_add(stretcher.read(backend->ringBuffer, audioData, numFrames),
+						std::memory_order_relaxed);
+			else
+#endif
 			if (!backend->ringBuffer.read((u8 *)audioData, numFrames * 4))
-				// underrun
+			{
 				memset(audioData, 0, numFrames * 4);
+#ifdef FLYCAST_A35
+				silentFrames.fetch_add(numFrames, std::memory_order_relaxed);
+#endif
+			}
 			backend->pushWait.Set();
 
 			return oboe::DataCallbackResult::Continue;
 		}
 
 		OboeBackend *backend;
+#ifdef FLYCAST_A35
+		AudioStretch stretcher;
+		std::atomic_bool stretchEnabled{false};
+		std::atomic<u64> outputFrames{0};
+		std::atomic<u64> silentFrames{0};
+#endif
 	};
 	AudioCallback audioCallback;
 
@@ -84,6 +104,12 @@ public:
 	{
 		// Actual capacity is size-1 to avoid overrun so add one buffer
 		ringBuffer.setCapacity((config::AudioBufferSize + SAMPLE_COUNT) * 4);
+#ifdef FLYCAST_A35
+		audioCallback.stretcher = {};
+		audioCallback.stretchEnabled = config::StretchAudio;
+		audioCallback.outputFrames = 0;
+		audioCallback.silentFrames = 0;
+#endif
 
 		oboe::AudioStreamBuilder builder;
 		oboe::Result result = builder.setDirection(oboe::Direction::Output)
@@ -138,8 +164,24 @@ public:
 			stream.reset();
 			localStream->stop();
 			localStream->close();
+#ifdef FLYCAST_A35
+			if (config::ShowFPS)
+				logBenchmarkAudio();
+#endif
 		}
 	}
+
+#ifdef FLYCAST_A35
+	void logBenchmarkAudio() const
+	{
+		const u64 frames = audioCallback.outputFrames.load(std::memory_order_relaxed);
+		if (frames != 0)
+			NOTICE_LOG(AUDIO, "Oboe PCM stretch=%d output_frames=%llu underrun_frames=%llu",
+					audioCallback.stretchEnabled.load(std::memory_order_relaxed),
+					(unsigned long long)frames,
+					(unsigned long long)audioCallback.silentFrames.load(std::memory_order_relaxed));
+	}
+#endif
 
 	u32 push(const void* frame, u32 samples, bool wait) override
 	{
@@ -203,5 +245,11 @@ public:
 	}
 };
 static OboeBackend oboeBackend;
+#ifdef FLYCAST_A35
+void logOboeBenchmarkAudio()
+{
+	oboeBackend.logBenchmarkAudio();
+}
+#endif
 
 #endif

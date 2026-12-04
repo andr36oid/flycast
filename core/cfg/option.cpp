@@ -46,6 +46,12 @@ Option<int, false> UITheme("UITheme", 0);
 // Sound
 
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
+#ifdef FLYCAST_A35
+Option<bool> StretchAudio("aica.StretchAudio", true);
+#endif
+#ifdef FLYCAST_A35_AICA_DEFERRED
+Option<int> AicaWorkerMode("aica.WorkerMode", 0);
+#endif
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
 #else

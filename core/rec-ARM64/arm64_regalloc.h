@@ -35,6 +35,15 @@ enum eFReg {
 static eReg alloc_regs[] = { W19, W20, W21, W22, W23, W24, W25, W26, (eReg)-1 };
 static eFReg alloc_fregs[] = { S8, S9, S10, S11, S12, S13, S14, S15, (eFReg)-1 };
 
+static inline bool usesCycleRegister()
+{
+#ifdef FLYCAST_A35_REGISTER_CYCLES
+	return !mmu_enabled();
+#else
+	return false;
+#endif
+}
+
 class Arm64Assembler;
 
 struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
@@ -43,6 +52,11 @@ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
 
 	void DoAlloc(RuntimeBlockInfo* block)
 	{
+#ifdef FLYCAST_A35_REGISTER_CYCLES
+		static const eReg regsWithCycleRegister[] = { W19, W20, W21, W22, W23, W24, W25, (eReg)-1 };
+		if (usesCycleRegister())
+			return RegAlloc::DoAlloc(block, regsWithCycleRegister, alloc_fregs);
+#endif
 		RegAlloc::DoAlloc(block, alloc_regs, alloc_fregs);
 	}
 

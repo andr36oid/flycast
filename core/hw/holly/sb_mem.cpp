@@ -113,7 +113,12 @@ T DYNACALL ReadMem_area0(u32 paddr)
 		}
 		// AICA sound registers
 		if (addr >= 0x00700000 && addr <= 0x00707FFF)
+		{
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+			aica::syncPoint(aica::SyncPoint::RegisterRead);
+#endif
 			return aica::readAicaReg<T>(addr);
+		}
 		// AICA RTC registers
 		if (addr >= 0x00710000 && addr <= 0x0071000B)
 			return aica::readRtcReg<T>(addr);
@@ -124,6 +129,9 @@ T DYNACALL ReadMem_area0(u32 paddr)
 	case 6:
 	case 7:
 		// AICA ram
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+		aica::syncPoint(aica::SyncPoint::RamRead);
+#endif
 		return ReadMemArr<T>(&aica::aica_ram[0], addr & ARAM_MASK);
 
 	default:
@@ -227,6 +235,13 @@ void DYNACALL WriteMem_area0(u32 paddr, T data)
 		// AICA sound registers
 		if (addr >= 0x00700000 && addr <= 0x00707FFF)
 		{
+#ifdef FLYCAST_A35_AICA_DEFERRED
+			if (aica::deferWrite(addr, data, sz, aica::SyncPoint::RegisterWrite))
+				return;
+#endif
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+			aica::syncPoint(aica::SyncPoint::RegisterWrite);
+#endif
 			aica::writeAicaReg(addr, data);
 			return;
 		}
@@ -242,6 +257,13 @@ void DYNACALL WriteMem_area0(u32 paddr, T data)
 	case 6:
 	case 7:
 		// AICA ram
+#ifdef FLYCAST_A35_AICA_DEFERRED
+		if (aica::deferWrite(addr, data, sz, aica::SyncPoint::RamWrite))
+			return;
+#endif
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+		aica::syncPoint(aica::SyncPoint::RamWrite);
+#endif
 		WriteMemArr(&aica::aica_ram[0], addr & ARAM_MASK, data);
 		return;
 

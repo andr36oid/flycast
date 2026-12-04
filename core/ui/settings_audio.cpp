@@ -31,6 +31,11 @@ void gui_settings_audio()
 		config::AudioVolume.calcDbPower();
 	};
 #ifdef __ANDROID__
+#ifdef FLYCAST_A35
+	if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "oboe")
+		OptionCheckbox(T("Stretch Slow Audio"), config::StretchAudio,
+				T("Smooths audio when the emulator runs below full speed."));
+#endif
 	if (config::AudioBackend.get() == "auto" || config::AudioBackend.get() == "android")
 		OptionCheckbox(T("Automatic Latency"), config::AutoLatency,
 				T("Automatically set audio latency. Recommended"));

@@ -12,6 +12,9 @@ void pvr_WriteReg(u32 paddr, u32 data);
 
 void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count);
 void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb);
+#ifdef FLYCAST_A35_FIGHT_JIT
+void TAWriteSQNonPolygon(u32 address, const SQBuffer *sq);
+#endif
 
 void YUV_init();
 void YUV_serialize(Serializer& ser);

@@ -117,12 +117,12 @@ u64 sh4_sched_now64()
 	return sh4_sched_ffb - Sh4cntx.sh4_sched_next;
 }
 
-void sh4_sched_request(int id, int cycles)
+static void set_deadline(sched_list& sched, int cycles)
 {
 	verify(cycles == -1 || (cycles >= 0 && cycles <= SH4_MAIN_CLOCK));
 
-	sched_list& sched = sch_list[id];
-	sched.start = sh4_sched_now();
+	const u32 now = sh4_sched_now();
+	sched.start = now;
 
 	if (cycles == -1)
 	{
@@ -130,11 +130,16 @@ void sh4_sched_request(int id, int cycles)
 	}
 	else
 	{
-		sched.end = sched.start + cycles;
+		sched.end = now + cycles;
 		if (sched.end == -1)
 			sched.end++;
 	}
 
+}
+
+void sh4_sched_request(int id, int cycles)
+{
+	set_deadline(sch_list[id], cycles);
 	sh4_sched_ffts();
 }
 
@@ -166,7 +171,8 @@ static void handle_cb(sched_list& sched)
 	int re_sch = sched.cb(sched.tag, remain, jitter, sched.arg);
 
 	if (re_sch > 0)
-		sh4_sched_request(&sched - &sch_list[0], std::max(0, re_sch - jitter));
+		// The tick scans all deadlines once after dispatching due callbacks.
+		set_deadline(sched, std::max(0, re_sch - jitter));
 }
 
 void sh4_sched_tick(int cycles)

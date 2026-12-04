@@ -9,6 +9,20 @@
 #include "stdclass.h"
 #include <array>
 
+#ifdef FLYCAST_A35
+#include "cfg/option.h"
+#ifdef FLYCAST_A35_JIT_MAP
+#include "hw/sh4/dyna/blockmanager.h"
+#endif
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+#include "hw/aica/aica_if.h"
+#endif
+#ifdef USE_OBOE
+#include "audio/audiostream.h"
+#endif
+#include <android/log.h>
+#endif
+
 #ifdef TEST_AUTOMATION
 #include "input/gamepad_device.h"
 #endif
@@ -162,9 +176,43 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			else
 				SPG_STATUS.fieldnum = 0;
 
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+			aica::syncPoint(aica::SyncPoint::Vblank);
+#endif
 			rend_vblank();
 
 			u64 now = getTimeMs();
+#ifdef FLYCAST_A35
+			if (config::ShowFPS)
+			{
+				static u64 vblanks;
+				static u64 lastLog;
+				++vblanks;
+				if (now - lastLog >= 1000)
+				{
+					__android_log_print(ANDROID_LOG_INFO, "FlycastBench",
+							"vblanks=%llu ms=%llu", (unsigned long long)vblanks, (unsigned long long)now);
+#ifdef USE_OBOE
+					logOboeBenchmarkAudio();
+#endif
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+					aica::logSyncPoints();
+#endif
+#ifdef FLYCAST_A35_JIT_MAP
+					const std::string request = get_writable_data_path("jit-map-request");
+					if (std::remove(request.c_str()) == 0)
+					{
+						const std::string path = get_writable_data_path("jit-blocks.txt");
+						const std::string partial = path + ".part";
+						bm_WriteBlockMap(partial);
+						if (std::rename(partial.c_str(), path.c_str()) == 0)
+							__android_log_print(ANDROID_LOG_INFO, "FlycastBench", "Wrote SH4 code map to %s", path.c_str());
+					}
+#endif
+					lastLog = now;
+				}
+			}
+#endif
 			cpu_time_idx = (cpu_time_idx + 1) % cpu_cycles.size();
 			if (cpu_cycles[cpu_time_idx] != 0)
 			{

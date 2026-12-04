@@ -205,6 +205,9 @@ static const HollyInterruptID ListEndInterrupt[5]=
 };
 
 
+#ifdef FLYCAST_A35
+[[gnu::cold, gnu::noinline]]
+#endif
 static void DYNACALL ta_handle_cmd(u32 trans)
 {
 	Ta_Dma* dat=(Ta_Dma*)(ta_tad.thd_data-32);
@@ -524,32 +527,41 @@ void ta_vtx_SoftReset()
 	ta_cur_state = TAS_NS;
 }
 
-static void DYNACALL ta_thd_data32_i(const simd256_t *data)
+#ifdef FLYCAST_A35
+[[gnu::cold, gnu::noinline]]
+#endif
+static void ta_packet_error(bool noContext)
 {
-	if (ta_ctx == NULL)
-	{
+	if (noContext)
 		INFO_LOG(PVR, "Warning: data sent to TA prior to ListInit. Ignored");
-		return;
-	}
-	if (ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE)
+	else
 	{
 		INFO_LOG(PVR, "Warning: TA data buffer overflow");
 		asic_RaiseInterrupt(holly_MATR_NOMEM);
-		return;
 	}
+}
 
-	simd256_t* dst = (simd256_t*)ta_tad.thd_data;
+static void DYNACALL ta_thd_data32_i(const simd256_t *data)
+{
+	if (unlikely(ta_ctx == nullptr))
+		return ta_packet_error(true);
+	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
+		return ta_packet_error(false);
 
 	// First byte is PCW
 	PCW pcw = *(const PCW*)data;
-	
-	// Copy the TA data
-	*dst = *data;
-
-	ta_tad.thd_data += 32;
+	u8 *const dst = ta_tad.thd_data;
+	std::memcpy(dst, data, sizeof(*data));
+	ta_tad.thd_data = dst + sizeof(*data);
 
 	//process TA state
-	u32 state_in = (ta_cur_state << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31);
+	const u32 current = ta_cur_state;
+#ifdef FLYCAST_A35
+	// A 32-byte vertex in an open 32-byte list leaves the FSM unchanged.
+	if (current == TAS_PLV32 && pcw.ParaType == ParamType_Vertex_Parameter)
+		return;
+#endif
+	u32 state_in = (current << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31);
 
 	u32 trans = ta_fsm[state_in];
 	ta_cur_state = (ta_state)trans;
@@ -570,6 +582,16 @@ void DYNACALL ta_vtx_data32(const SQBuffer *data)
 {
 	ta_thd_data32_i((const simd256_t *)data);
 }
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+void DYNACALL TAWriteSQ(u32 address, const SQBuffer *buffers)
+{
+	const SQBuffer *packet = &buffers[(address >> 5) & 1];
+	if (unlikely((address & 0x01800000) != 0))
+		return TAWriteSQNonPolygon(address, packet);
+	ta_thd_data32_i(reinterpret_cast<const simd256_t *>(packet));
+}
+#endif
 
 void ta_vtx_data(const SQBuffer *data, u32 size)
 {

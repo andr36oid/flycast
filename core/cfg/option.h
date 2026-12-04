@@ -374,6 +374,12 @@ extern Option<int, false> UITheme;          // 0 -> Dark, 1 -> Light, 2 -> Dream
 
 constexpr bool LimitFPS = true;
 extern Option<bool> DSPEnabled;
+#ifdef FLYCAST_A35
+extern Option<bool> StretchAudio;
+#endif
+#ifdef FLYCAST_A35_AICA_DEFERRED
+extern Option<int> AicaWorkerMode;
+#endif
 extern Option<int> AudioBufferSize;	//In samples ,*4 for bytes
 extern Option<bool> AutoLatency;
 

@@ -16,6 +16,14 @@ void init();
 void reset(bool hard);
 void term();
 void timeStep();
+#if defined(FLYCAST_A35_AICA_PROBE) || defined(FLYCAST_A35_AICA_BATCHED)
+enum class SyncPoint { RegisterRead, RegisterWrite, RamRead, RamWrite, Dma, Vblank, Lifecycle, Count };
+void syncPoint(SyncPoint point);
+void logSyncPoints();
+#endif
+#ifdef FLYCAST_A35_AICA_DEFERRED
+bool deferWrite(u32 address, u32 value, u32 width, SyncPoint point);
+#endif
 void serialize(Serializer& ser);
 void deserialize(Deserializer& deser);
 

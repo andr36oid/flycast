@@ -20,6 +20,9 @@
 #include "http_client.h"
 #include "achievements/achievements.h"
 #include "android_locale.h"
+#ifdef FLYCAST_A35_JIT_MAP
+#include "hw/sh4/dyna/blockmanager.h"
+#endif
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -32,6 +35,11 @@
 #include <jni.h>
 #include <unistd.h>
 #include <exception>
+
+#ifdef FLYCAST_PGO_GENERATE
+extern "C" void __llvm_profile_set_filename(const char *);
+extern "C" int __llvm_profile_write_file();
+#endif
 
 JavaVM* g_jvm;
 namespace jni
@@ -164,6 +172,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnv
 
     if (first_init)
     {
+#ifdef FLYCAST_PGO_GENERATE
+		const std::string profilePath = jni::String(filesDirectory, false).to_string() + "/flycast-%p.profraw";
+		__llvm_profile_set_filename(profilePath.c_str());
+#endif
         // Do one-time initialization
     	EventManager::listen(Event::Pause, emuEventCallback);
     	EventManager::listen(Event::Resume, emuEventCallback);
@@ -279,11 +291,18 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_pause(JNIE
 	else if (game_started && stopEmu())
 	{
 		game_started = true; // restart when resumed
+#ifdef FLYCAST_A35_JIT_MAP
+		bm_WriteBlockMap(get_writable_data_path("jit-blocks.txt"));
+#endif
 		if (config::AutoSaveState) {
 			savestateThread.WaitToEnd();
 			savestateThread.Start();
 		}
 	}
+#ifdef FLYCAST_PGO_GENERATE
+	if (__llvm_profile_write_file() != 0)
+		__android_log_print(ANDROID_LOG_ERROR, "FlycastBench", "Failed to write PGO profile");
+#endif
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_resume(JNIEnv *env,jobject obj)
