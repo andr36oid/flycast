@@ -429,6 +429,10 @@ void bm_WriteBlockMap(const std::string& file)
 #if defined(FLYCAST_A35_JIT_MAP) && HOST_CPU == CPU_ARM64
 		extern void dumpArm64FastmemFaults(FILE *file);
 		dumpArm64FastmemFaults(f);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		extern void dumpArm64SelfLoopStats(FILE *file);
+		dumpArm64SelfLoopStats(f);
+#endif
 #endif
 		fclose(f);
 		INFO_LOG(DYNAREC, "Finished writing block map");

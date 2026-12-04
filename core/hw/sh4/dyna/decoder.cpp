@@ -25,6 +25,19 @@
 static RuntimeBlockInfo* blk;
 static Sh4Cycles cycleCounter;
 
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
+// Follow short forward BRA: decode the delay slot, then go on at the target
+// in the same block. Forward only, so sh4_code_size = end - vaddr covers
+// every decoded byte plus the skipped gap, and the SMC page protection,
+// block check and readm folding (all contiguous-span users) stay correct.
+#define FOLLOW_MAX_DISTANCE 512
+#define FOLLOW_MAX_COUNT 4
+static u32 followTarget = NullAddress;
+static u32 followCount;
+static u32 followMaxCycles;
+u64 dec_followedBranches;	// statistics: BRA followed since start
+#endif
+
 static inline shil_param mk_imm(u32 immv)
 {
 	return shil_param(immv);
@@ -141,7 +154,23 @@ sh4dec(i1000_1101_iiii_iiii)
 //bra <bdisp12>
 sh4dec(i1010_iiii_iiii_iiii)
 {
-	dec_End(dec_jump_simm12(op),BET_StaticJump,true);
+	const u32 dst = dec_jump_simm12(op);
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
+	// dst >= rpc + 4: strictly past the delay slot, never backwards
+	if (config::Sh4FollowBranches && !mmu_enabled()
+			&& dst >= state.cpu.rpc + 4 && dst - state.cpu.rpc <= FOLLOW_MAX_DISTANCE
+			&& followCount < FOLLOW_MAX_COUNT
+			&& blk->oplist.size() < BLOCK_MAX_SH_OPS_SOFT - 32
+			&& blk->guest_cycles < followMaxCycles)
+	{
+		followTarget = dst;
+		followCount++;
+		state.NextOp = NDO_Delayslot;
+		state.DelayOp = NDO_NextOp;
+		return;
+	}
+#endif
+	dec_End(dst,BET_StaticJump,true);
 }
 //braf <REG_N>
 sh4dec(i0000_nnnn_0010_0011)
@@ -997,6 +1026,11 @@ bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
 	
 	blk->guest_opcodes = 0;
 	cycleCounter.reset();
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
+	followTarget = NullAddress;
+	followCount = 0;
+	followMaxCycles = max_cycles;
+#endif
 	// If full MMU, don't allow the block to extend past the end of the current 4K page
 	u32 max_pc = mmu_enabled() ? ((state.cpu.rpc >> 12) + 1) << 12 : 0xFFFFFFFF;
 	
@@ -1057,6 +1091,16 @@ bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
 						OpDesc[op]->rec_oph(op);
 					}
 					state.cpu.rpc+=2;
+#if defined(FLYCAST_A35_FIGHT_JIT) && !defined(LIBRETRO)
+					if (followTarget != NullAddress && state.cpu.is_delayslot)
+					{
+						// Delay slot of a followed BRA done: continue at the target
+						state.cpu.rpc = followTarget;
+						state.cpu.is_delayslot = false;
+						followTarget = NullAddress;
+						dec_followedBranches++;
+					}
+#endif
 				}
 			}
 			break;
@@ -1097,6 +1141,9 @@ _end:
 	blk->NextBlock=state.NextAddr;
 	blk->BranchBlock=state.JumpAddr;
 	blk->BlockType=state.BlockType;
+	// bt/bf/bt.s/bf.s back to the first instruction of this block
+	blk->self_loop = !mmu_enabled() && BET_GET_CLS(blk->BlockType) == BET_CLS_COND
+			&& blk->BranchBlock == blk->vaddr;
 
 	verify(blk->oplist.size() <= BLOCK_MAX_SH_OPS_HARD);
 	

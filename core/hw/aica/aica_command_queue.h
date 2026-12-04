@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aica_batch.h"
+#include "oslib/thread_affinity.h"
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +35,7 @@ public:
 		skipWake.store(fastJoin, std::memory_order_relaxed);
 		producerNice = getpriority(PRIO_PROCESS, 0);
 		requestedNice.store(producerNice, std::memory_order_relaxed);
+		affinityRequested.store(config::A35ThreadAffinity, std::memory_order_relaxed);
 	}
 
 	void addSample()
@@ -249,6 +251,7 @@ private:
 	void consume(void (*runSamples)(u32), ApplyWrite apply)
 	{
 		ThreadName name("Flycast-aica");
+		bool affinity = false;
 		u32 next = 0;
 		u64 sampleIndex = 0;
 		int nice = getpriority(PRIO_PROCESS, 0);
@@ -261,6 +264,15 @@ private:
 			{
 				waitForWork(next);
 				continue;
+			}
+			const bool requested = affinityRequested.load(std::memory_order_relaxed);
+			if (affinity != requested)
+			{
+				if (requested)
+					oslib::pinThisThread(oslib::BusyThread::Aica, true);
+				else
+					oslib::unpinThisThread();
+				affinity = requested;
 			}
 			const int target = requestedNice.load(std::memory_order_relaxed);
 			if (nice != target)
@@ -322,6 +334,7 @@ private:
 	std::atomic_bool skipWake{false};
 	std::atomic<u32> spinNs{0};
 	std::atomic<int> requestedNice{0};
+	std::atomic<bool> affinityRequested{false};
 	std::atomic<int> appliedNice{0};
 	std::atomic<u64> finishedSamples{0};
 	std::atomic<u64> waitingSince{0};

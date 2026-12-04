@@ -18,6 +18,7 @@
 */
 
 #include "mainui.h"
+#include "oslib/thread_affinity.h"
 #include "hw/pvr/Renderer_if.h"
 #include "gui.h"
 #include "oslib/oslib.h"
@@ -99,6 +100,7 @@ void mainui_loop(bool forceStart)
 	if (forceStart)
 		mainui_enabled = true;
 	mainui_init();
+	oslib::pinThisThread(oslib::BusyThread::Render);
 	RenderType currentRenderer = config::RendererType;
 
 	while (mainui_enabled)
@@ -118,6 +120,8 @@ void mainui_loop(bool forceStart)
 
 		if (config::RendererType != currentRenderer || forceReinit)
 		{
+			// A new device starts GPU driver threads; let them use every core.
+			oslib::unpinThisThread();
 			mainui_term();
 			int prevApi = isOpenGL(currentRenderer) ? 0 : isVulkan(currentRenderer) ? 1 : currentRenderer == RenderType::DirectX9 ? 2 : 3;
 			int newApi = isOpenGL(config::RendererType) ? 0 : isVulkan(config::RendererType) ? 1 : config::RendererType == RenderType::DirectX9 ? 2 : 3;
@@ -142,6 +146,7 @@ void mainui_loop(bool forceStart)
 				}
 			}
 			mainui_init();
+			oslib::pinThisThread(oslib::BusyThread::Render);
 			forceReinit = false;
 			currentRenderer = config::RendererType;
 		}

@@ -57,6 +57,11 @@ struct DynaRBI : RuntimeBlockInfo
 	Condition exitFlags = al;
 	bool dynamicLink = false;
 	bool inlineDispatch = false;
+	// Self-loop block: offsets from the start of the block's code.
+	// loopEdgeOffset is the one instruction that is patched when the block
+	// is linked to or unlinked from itself. 0 if not a self-loop block.
+	u32 loopEdgeOffset = 0;
+	u32 loopLeaveOffset = 0;
 #endif
 
 private:
@@ -66,6 +71,31 @@ private:
 
 static u64 jmp_stack;
 static Arm64UnwindInfo unwinder;
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+// Self-loop statistics. Blocks are counted when compiled. Iterations are
+// counted by generated code when Sh4SelfLoops is 2.
+struct SelfLoopStats
+{
+	u64 candidates;		// blocks whose conditional branch targets their own start
+	u64 compiled;		// compiled as in-register loops
+	u64 notEligible;	// unprotected page, temp block, cycle count, size
+	u64 rejected[6];	// by RegAlloc::LoopPlanResult
+	u64 pinnedRegs;		// sum over compiled loop blocks
+	u64 iterations;		// back edges taken with registers kept
+};
+static SelfLoopStats selfLoopStats;
+
+void dumpArm64SelfLoopStats(FILE *file)
+{
+	const SelfLoopStats& s = selfLoopStats;
+	fprintf(file, "selfloops: candidates %llu compiled %llu not_eligible %llu bad_op %llu control_reg %llu"
+			" too_many_gregs %llu too_many_fregs %llu pinned_regs %llu iterations %llu\n",
+			(unsigned long long)s.candidates, (unsigned long long)s.compiled, (unsigned long long)s.notEligible,
+			(unsigned long long)s.rejected[1], (unsigned long long)s.rejected[2], (unsigned long long)s.rejected[3],
+			(unsigned long long)s.rejected[4], (unsigned long long)s.pinnedRegs, (unsigned long long)s.iterations);
+}
+#endif
 
 static void (*mainloop)(void *context);
 static void (*handleException)();
@@ -372,6 +402,32 @@ public:
 		// run register allocator
 		regalloc.DoAlloc(block);
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+		// A block that branches back to its own start can iterate with its
+		// guest registers left in host registers. Not for blocks that compare
+		// their guest code at entry (the back edge would skip the compare).
+		bool selfLoop = false;
+		if (config::Sh4SelfLoops != 0 && block->self_loop && !mmu_enabled())
+		{
+			selfLoopStats.candidates++;
+			if (!optimise || force_checks || !usesCycleRegister() || block->temp_block
+					|| block->guest_cycles >= 4096 || block->oplist.size() > 96)
+				selfLoopStats.notEligible++;
+			else
+			{
+				const auto plan = regalloc.PlanLoop();
+				selfLoopStats.rejected[plan]++;
+				selfLoop = plan == Arm64RegAlloc::LoopOk;
+				if (selfLoop)
+				{
+					selfLoopStats.compiled++;
+					selfLoopStats.pinnedRegs += regalloc.PinnedCount();
+				}
+			}
+		}
+		Label loopHead;
+#endif
+
 		// scheduler
 		const Register& cycles = usesCycleRegister() ? w26 : w1;
 		if (!usesCycleRegister())
@@ -411,14 +467,26 @@ public:
 #ifdef FLYCAST_A35
 		// Issue the block's first guest register loads back to back so the
 		// in-order pipeline overlaps their latency.
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (selfLoop)
+		{
+			// Entry only: the back edge jumps to loopHead with these loaded
+			regalloc.LoopPreload();
+			Bind(&loopHead);
+		}
+		else
+#endif
 		if (optimise && useAuditJit(PreloadLiveIns))
 			regalloc.PreloadLiveIns(8, 2, 2);
 #endif
 
 #ifdef FLYCAST_A35_FIGHT_JIT
-		const bool keepBranchState = config::Sh4BranchState && !mmu_enabled();
+		// A self-loop always keeps the delayed branch condition in w29: the
+		// synthetic pc_dyn register is then never allocated or stored.
+		const bool keepBranchState = (config::Sh4BranchState || selfLoop) && !mmu_enabled();
 		auto& armBlock = *static_cast<DynaRBI *>(block);
 		armBlock.dynamicLink = config::Sh4DynamicLink && !mmu_enabled();
+		block->twoEntryDispatch = armBlock.dynamicLink && config::Sh4TwoEntryDispatch;
 		armBlock.inlineDispatch = useAuditJit(InlineDispatch) && !mmu_enabled();
 		// In a non-delayed conditional block the final comparison can feed
 		// the exit directly. The allocator still writes the architectural T bit.
@@ -1365,6 +1433,10 @@ public:
 			}
 			regalloc.OpEnd(&op);
 		}
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (selfLoop)
+			genLoopBackEdge(armBlock, loopHead);
+#endif
 		regalloc.Cleanup();
 
 		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
@@ -1389,6 +1461,88 @@ public:
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
 	}
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+	// End of a self-loop block's body. Flags and w29 still hold the branch
+	// condition. Layout:
+	//     branch not taken        -> leave
+	//     cycle budget used up    -> leave
+	//   edge:
+	//     sub w26, w26, #cycles      (b leave while not linked to itself)
+	//     b loopHead
+	//   leave:
+	//     store the pinned registers
+	//     (the normal, relinkable exit code follows and tests the condition again)
+	// Nothing here changes the flags or w29, so the exit code sees them as usual.
+	// The budget test and the subtraction are the block entry's own: guest
+	// time advances exactly as it does when the block is entered each time.
+	void genLoopBackEdge(DynaRBI& armBlock, Label& loopHead)
+	{
+		Label leave;
+		const bool takenWhenSet = (block->BlockType & 1) != 0;
+		if (armBlock.exitFlags != al)
+			B(&leave, takenWhenSet ? InvertCondition(armBlock.exitFlags) : armBlock.exitFlags);
+		else
+		{
+			Register condition = w29;
+			if (!block->has_jcond)
+			{
+				eReg host;
+				if (regalloc.PinnedHostReg(reg_sr_T, host))
+					condition = Register(host, 32);
+				else
+				{
+					// T is not touched by this block, or only through the context
+					condition = w11;
+					Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
+				}
+			}
+			if (takenWhenSet)
+				Tbz(condition, 0, &leave);
+			else
+				Tbnz(condition, 0, &leave);
+		}
+		Tbnz(w26, 31, &leave);
+
+		armBlock.loopEdgeOffset = (u32)GetBuffer()->GetCursorOffset();
+		auto *edge = GetCursorAddress<Instruction *>();
+		// Not linked yet: the first taken exit goes through the link stub,
+		// which sets pBranchBlock and calls Relink(), which patches this.
+		B(&leave);
+		EnsureCodeSize(edge, 1);
+		if (config::Sh4SelfLoops == 2)
+		{
+			Mov(x9, reinterpret_cast<uintptr_t>(&selfLoopStats.iterations));
+			Ldr(x10, MemOperand(x9));
+			Add(x10, x10, 1);
+			Str(x10, MemOperand(x9));
+		}
+		B(&loopHead);
+
+		Bind(&leave);
+		armBlock.loopLeaveOffset = (u32)GetBuffer()->GetCursorOffset();
+		regalloc.LoopWriteback();
+	}
+
+public:
+	// Rewrite the back edge instruction of a self-loop block. The loop only
+	// runs in registers while the block is linked to itself, so discarding
+	// the block (code page written, cache flush) ends it at the next back
+	// edge, the same point where a linked block stops being re-entered.
+	void PatchLoopEdge(DynaRBI *rbi)
+	{
+		auto *edge = GetCursorAddress<Instruction *>();
+		if (rbi->pBranchBlock == rbi)
+			Sub(w26, w26, rbi->guest_cycles);
+		else
+		{
+			Label leave;
+			BindToOffset(&leave, (ptrdiff_t)rbi->loopLeaveOffset - (ptrdiff_t)rbi->loopEdgeOffset);
+			B(&leave);
+		}
+		EnsureCodeSize(edge, 1);
+	}
+#endif
 
 	void canonStart(const shil_opcode *op)
 	{
@@ -1813,17 +1967,20 @@ public:
 #if defined(FLYCAST_A35_FIGHT_JIT) && !defined(NO_BLOCK_LINKING)
 			if (static_cast<DynaRBI *>(block)->dynamicLink)
 			{
-				const bool perSite = static_cast<DynaRBI *>(block)->inlineDispatch;
+				const bool perSite = block->twoEntryDispatch || static_cast<DynaRBI *>(block)->inlineDispatch;
 				auto *start = GetCursorAddress<Instruction *>();
 				if (sh4ctx.CpuRunning && block->relink_data == 0)
 				{
-					if (block->pBranchBlock != nullptr)
+					RuntimeBlockInfo *second = block->twoEntryDispatch ? block->pNextBlock : nullptr;
+					for (RuntimeBlockInfo *target : { block->pBranchBlock, second })
 					{
+						if (target == nullptr)
+							continue;
 						Label miss;
-						Mov(w0, block->pBranchBlock->vaddr);
+						Mov(w0, target->vaddr);
 						Cmp(w29, w0);
 						B(&miss, ne);
-						GenBranch((DynaCode *)block->pBranchBlock->code);
+						GenBranch((DynaCode *)target->code);
 						Bind(&miss);
 					}
 					GenCall(linkBlockGenericStub);
@@ -1837,7 +1994,8 @@ public:
 				}
 				// Leave room for a guarded target after the first visit, or for
 				// the inline dispatch once the site is polymorphic.
-				EnsureCodeSize(start, perSite ? dynamicExitSize : 6);
+				const int exitSize = block->twoEntryDispatch ? 12 : (perSite ? dynamicExitSize : 6);
+				EnsureCodeSize(start, exitSize);
 				break;
 			}
 #endif
@@ -3253,6 +3411,15 @@ u32 DynaRBI::Relink()
 	u32 code_size = compiler->RelinkBlock(this);
 	compiler->Finalize(true);
 	delete compiler;
+#ifdef FLYCAST_A35_FIGHT_JIT
+	if (loopEdgeOffset != 0)
+	{
+		compiler = new Arm64Assembler(sh4ctx, codeBuffer, (u8 *)this->code + loopEdgeOffset);
+		compiler->PatchLoopEdge(this);
+		compiler->Finalize(true);
+		delete compiler;
+	}
+#endif
 	jitWriteProtect(codeBuffer, true);
 
 	return code_size;

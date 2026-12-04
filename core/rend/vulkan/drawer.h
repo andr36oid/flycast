@@ -315,8 +315,21 @@ public:
 		if (!frameRendered)
 			return false;
 		frameRendered = false;
+#ifdef FLYCAST_A35_MALI
+		// The game pass may have used only the top-left part of the attachment.
+		// Stop half a texel short so the linear filter never reads outside it.
+		float uMax = 1.f;
+		float vMax = 1.f;
+		if (renderExtent.width < viewport.width)
+			uMax = (renderExtent.width - 0.5f) / viewport.width;
+		if (renderExtent.height < viewport.height)
+			vMax = (renderExtent.height - 0.5f) / viewport.height;
+		GetContext()->PresentFrame(colorAttachments[GetCurrentImage()]->GetImage(),
+				colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio, uMax, vMax);
+#else
 		GetContext()->PresentFrame(colorAttachments[GetCurrentImage()]->GetImage(),
 				colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio);
+#endif
 
 		return true;
 	}
@@ -340,6 +353,22 @@ private:
 	bool frameRendered = false;
 	float aspectRatio = 0.f;
 	bool emulateFramebuffer = false;
+	// Part of the attachments used by the current game pass. Equal to viewport unless
+	// rend.MaliDynRes or rend.MaliRenderWidth reduce it.
+	vk::Extent2D renderExtent;
+#ifdef FLYCAST_A35_MALI
+	void chooseRenderExtent();
+
+	// Size last drawn into each colour attachment
+	std::vector<vk::Extent2D> drawnExtents;
+	int dynStep = 0;
+	int dynOver = 0;
+	int dynUnder = 0;
+	int dynHoldOff = 0;
+	u32 dynSerial = 0;
+	u64 dynLastFrameUs = 0;
+	float dynFrameIntervalUs = 0.f;
+#endif
 };
 
 class TextureDrawer : public Drawer

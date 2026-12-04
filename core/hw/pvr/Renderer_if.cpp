@@ -243,6 +243,8 @@ private:
 		if (taContext == nullptr)
 			return;
 
+		// tile clipping is used to calculate framebuffer size in RTT below
+		setTileClipping(taContext->rend);
 		int width, height;
 		getScaledFramebufferSize(taContext->rend, width, height);
 		taContext->rend.framebufferWidth = width;
@@ -393,7 +395,10 @@ public:
 			{
 				// force 60/50 FPS now
 				lastInterval = 1;
-				stability = std::max(stability, 10);
+				if (config::NewSwapIntervalDetector)
+					currentInterval = 1;
+				else
+					stability = std::max(stability, 10);
 				return;
 			}
 		}
@@ -404,6 +409,33 @@ public:
 		const float refreshRate = SPG_CONTROL.isPAL() ? 20_sh4ms : 16667_sh4us;
 		int interval = std::round(avgRenderInterval / refreshRate);
 		float frac = std::abs(avgRenderInterval / refreshRate - interval);
+
+		if (config::NewSwapIntervalDetector)
+		{
+			if ((interval == 2 && frac <= .05f) || (interval == 1 && frac <= .2f))
+			{
+				if (lastInterval == interval)
+				{
+					if (++stability >= 10)
+						currentInterval = interval;
+					unstable = 0;
+				}
+				else
+				{
+					lastInterval = interval;
+					stability = 0;
+					++unstable;
+				}
+			}
+			else
+			{
+				stability = 0;
+				++unstable;
+			}
+			if (unstable >= 30 && avgRenderInterval < 2.f * refreshRate)
+				currentInterval = 1;
+			return;
+		}
 
 		if (frac <= .05f || (interval == 1 && frac <= .2f))
 		{
@@ -420,8 +452,10 @@ public:
 		}
 	}
 
-	int swapInterval()
+	int swapInterval() const
 	{
+		if (config::NewSwapIntervalDetector)
+			return currentInterval;
 		if (stability < 10)
 			return -1;
 		else
@@ -432,6 +466,8 @@ public:
 	{
 		lastInterval = 1;
 		stability = 0;
+		unstable = 0;
+		currentInterval = 1;
 
 		lastRender = 0;
 		renderInterval = 0;
@@ -445,10 +481,14 @@ private:
 		SwapIntervalDetector *self = (SwapIntervalDetector *)arg;
 		self->lastRender = 0;
 		self->lastInterval = 1;
+		if (config::NewSwapIntervalDetector)
+			self->reset();
 	}
 
 	int lastInterval;
 	int stability;
+	int unstable;
+	int currentInterval;
 
 	u64 lastRender;
 	u64 renderInterval;

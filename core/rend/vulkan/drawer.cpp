@@ -21,6 +21,10 @@
 #include "drawer.h"
 #include "hw/pvr/pvr_mem.h"
 #include "rend/sorter.h"
+#ifdef FLYCAST_A35_MALI
+#include <android/log.h>
+#include <chrono>
+#endif
 
 TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
 {
@@ -463,6 +467,8 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 		depthAttachment->Init(width, height, GetContext()->GetDepthFormat(),
 				vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eTransientAttachment,
 				"RTT DEPTH ATTACHMENT");
+		setImageLayout(commandBuffer, depthAttachment->GetImage(), GetContext()->GetDepthFormat(),
+				1, vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthStencilAttachmentOptimal);
 	}
 	vk::Image colorImage;
 	vk::ImageView colorImageView;
@@ -706,11 +712,132 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 	Drawer::Init(samplerManager, screenPipelineManager.get());
 }
 
+#ifdef FLYCAST_A35_MALI
+namespace
+{
+// Game pass size in eighths of the full width and height. Width goes first:
+// the Dreamcast itself often rendered narrow and stretched, and it blurs less.
+struct DynResStep
+{
+	u8 width;
+	u8 height;
+};
+constexpr DynResStep dynResLadder[] = {
+		{ 8, 8 },	// 640x480	100 % of the pixels
+		{ 7, 8 },	// 560x480	87.5 %
+		{ 6, 8 },	// 480x480	75 %
+		{ 6, 6 },	// 480x360	56 %
+		{ 5, 5 },	// 400x300	39 %
+		{ 4, 4 },	// 320x240	25 %
+};
+constexpr int dynResSteps = (int)std::size(dynResLadder);
+// Part of the pass time that does not shrink with the pixel count (vertex and tiling work). Estimate.
+constexpr float dynResFixedUs = 4000.f;
+// Frames to wait after a change: results arrive two frames late
+constexpr int dynResHoldOff = 4;
+constexpr int dynResDownAfter = 2;
+constexpr int dynResUpAfter = 45;
+
+float dynResPixels(int step) {
+	return dynResLadder[step].width * dynResLadder[step].height / 64.f;
+}
+}
+
+void ScreenDrawer::chooseRenderExtent()
+{
+	renderExtent = viewport;
+	// Widescreen sets its scissor from the full size, rotation swaps the axes and
+	// framebuffer emulation reads the whole image back: leave those alone.
+	if (emulateFramebuffer || config::Widescreen || config::Rotate90)
+	{
+		dynStep = 0;
+		return;
+	}
+	if (!config::MaliDynRes)
+	{
+		dynStep = 0;
+		const int percent = std::min(std::max((int)config::MaliRenderWidth, 50), 100);
+		if (percent < 100)
+			renderExtent.width = std::min(viewport.width, std::max(2u, (viewport.width * percent / 100 + 1) & ~1u));
+		return;
+	}
+
+	const u64 now = std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	if (dynLastFrameUs != 0)
+	{
+		const float interval = std::min((float)(now - dynLastFrameUs), 100000.f);
+		dynFrameIntervalUs = dynFrameIntervalUs == 0.f ? interval : dynFrameIntervalUs * 0.875f + interval * 0.125f;
+	}
+	dynLastFrameUs = now;
+
+	const int floorStep = std::min(std::max((int)config::MaliDynResFloor, 0), dynResSteps - 1);
+	u32 passUs;
+	const u32 serial = commandPool->GetLastScreenPass(passUs);
+	if (dynHoldOff > 0)
+	{
+		dynHoldOff--;
+		dynSerial = serial;
+	}
+	else if (serial != dynSerial)
+	{
+		dynSerial = serial;
+		// A game known to run at half the refresh rate has twice the time
+		float budget = (float)std::max((int)config::MaliDynResBudget, 2000);
+		if (rendContext->swapInterval >= 2)
+			budget *= 2.f;
+		// Only shrink when the GPU pass fills most of the time between two frames.
+		// If the emulated CPU is the limit, a smaller picture would cost quality and gain nothing.
+		const bool gpuBound = dynFrameIntervalUs == 0.f || passUs > dynFrameIntervalUs * 0.8f;
+		const int oldStep = dynStep;
+		if (passUs > budget && gpuBound)
+		{
+			dynUnder = 0;
+			if (++dynOver >= dynResDownAfter && dynStep < floorStep)
+				dynStep++;
+		}
+		else
+		{
+			dynOver = 0;
+			if (dynStep > 0)
+			{
+				const float scaled = std::max(passUs - dynResFixedUs, 0.f) * dynResPixels(dynStep - 1) / dynResPixels(dynStep);
+				if (dynResFixedUs + scaled < budget * 0.85f)
+				{
+					if (++dynUnder >= dynResUpAfter)
+						dynStep--;
+				}
+				else {
+					dynUnder = 0;
+				}
+			}
+		}
+		if (dynStep != oldStep)
+		{
+			dynOver = 0;
+			dynUnder = 0;
+			dynHoldOff = dynResHoldOff;
+			if (config::MaliTiming)
+				__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanDynRes", "step=%d was=%d gpu_us=%u budget_us=%.0f interval_us=%.0f",
+						dynStep, oldStep, passUs, budget, dynFrameIntervalUs);
+		}
+	}
+	dynStep = std::min(dynStep, floorStep);
+	renderExtent.width = std::min(viewport.width, std::max(2u, (viewport.width * dynResLadder[dynStep].width / 8 + 1) & ~1u));
+	renderExtent.height = std::min(viewport.height, std::max(2u, viewport.height * dynResLadder[dynStep].height / 8));
+}
+#endif
+
 vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 {
 	if (!renderPassStarted)
 	{
 		NewImage();
+#ifdef FLYCAST_A35_MALI
+		chooseRenderExtent();
+#else
+		renderExtent = viewport;
+#endif
 		frameRendered = false;
 		vk::CommandBuffer commandBuffer = commandPool->Allocate(true);
 		commandBuffer.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
@@ -725,6 +852,12 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 
 		bool clear = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer;
 #ifdef FLYCAST_A35_MALI
+		// What this attachment holds was drawn at another size: it cannot be reused
+		if (drawnExtents.size() != colorAttachments.size())
+			drawnExtents.assign(colorAttachments.size(), vk::Extent2D());
+		if (drawnExtents[GetCurrentImage()] != renderExtent)
+			clear = true;
+		drawnExtents[GetCurrentImage()] = renderExtent;
 		// This DOA2 trial can clear the screen attachment before drawing.
 		// Keep guest framebuffer contents for other titles.
 		if (config::MaliClearFrame && !emulateFramebuffer && settings.content.gameId == "RDC-0140")
@@ -737,15 +870,20 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 		commandPool->StartGpuTimer(commandBuffer, renderPass == *renderPassClear ? "screen-clear" : "screen-load");
 #endif
 		commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(renderPass, *framebuffers[GetCurrentImage()],
-				vk::Rect2D( { 0, 0 }, viewport), clear_colors), vk::SubpassContents::eInline);
+				vk::Rect2D( { 0, 0 }, renderExtent), clear_colors), vk::SubpassContents::eInline);
 		currentCommandBuffer = commandBuffer;
 		renderPassStarted = true;
 	}
-	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, UseHwDepth() ? 0.f : 1.f, UseHwDepth() ? 1.f : 0.f));
+	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)renderExtent.width, (float)renderExtent.height, UseHwDepth() ? 0.f : 1.f, UseHwDepth() ? 1.f : 0.f));
 
-	matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
+	matrices.CalcMatrices(rendContext, renderExtent.width, renderExtent.height);
 
-	SetBaseScissor(viewport);
+	SetBaseScissor(renderExtent);
+	// Nothing may be drawn outside the render area of the pass
+	baseScissor.extent.width = std::min(baseScissor.extent.width,
+			renderExtent.width - std::min((u32)baseScissor.offset.x, renderExtent.width));
+	baseScissor.extent.height = std::min(baseScissor.extent.height,
+			renderExtent.height - std::min((u32)baseScissor.offset.y, renderExtent.height));
 	currentCommandBuffer.setScissor(0, baseScissor);
 
 	return currentCommandBuffer;

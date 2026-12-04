@@ -36,6 +36,9 @@ Option<bool, false> Sh4BranchState("Sh4BranchState", true);
 Option<int, false> Sh4AuditJit("Sh4AuditJit", 0);
 Option<bool, false> Sh4FastVector("Sh4FastVector", false);
 Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
+Option<bool, false> Sh4TwoEntryDispatch("Sh4TwoEntryDispatch", false);
+Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
+Option<int, false> Sh4SelfLoops("Sh4SelfLoops", 0);
 #endif
 
 // General
@@ -59,6 +62,7 @@ Option<int, false> UITheme("UITheme", 0);
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
 #ifdef FLYCAST_A35
 Option<bool> StretchAudio("aica.StretchAudio", true);
+Option<bool> A35ThreadAffinity("A35ThreadAffinity", false);
 Option<bool> StretchConcealment("aica.StretchConcealment", false);
 #endif
 #ifdef FLYCAST_A35_AICA_DEFERRED
@@ -115,6 +119,7 @@ Option<bool> PerStripSorting("rend.PerStripSorting");
 // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
 // wait at the next StartRender instead. Screen renders only.
 Option<bool> DeferRenderDoneWait("pvr.DeferRenderDoneWait", false);
+Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
 #ifdef FLYCAST_A35_MALI
 Option<bool> MaliTiming("rend.MaliTiming", false);
 Option<bool> MaliTextureDescriptors("rend.MaliTextureDescriptors", false);
@@ -123,6 +128,14 @@ Option<bool> MaliHwDepth("rend.MaliHwDepth", false);
 // Clear the colour target at the start of every frame instead of loading the old one
 Option<bool> MaliClearFrame("rend.MaliClearFrame", false);
 Option<bool> MaliSkipBinds("rend.MaliSkipBinds", false);
+// Pick the game pass size per frame from the measured GPU pass time
+Option<bool> MaliDynRes("rend.MaliDynRes", false);
+// GPU time allowed for the game pass, in microseconds, for a 60 fps game
+Option<int> MaliDynResBudget("rend.MaliDynResBudget", 13000);
+// Lowest ladder step the controller may use (0 = full size, 5 = half size on both axes)
+Option<int> MaliDynResFloor("rend.MaliDynResFloor", 5);
+// Fixed horizontal size of the game pass in percent (50-100). Height is not changed.
+Option<int> MaliRenderWidth("rend.MaliRenderWidth", 100);
 #endif
 #ifdef __APPLE__
 Option<bool> DelayFrameSwapping("rend.DelayFrameSwapping", false);

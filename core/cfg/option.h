@@ -362,6 +362,9 @@ extern Option<bool, false> Sh4BranchState;
 extern Option<int, false> Sh4AuditJit;
 extern Option<bool, false> Sh4FastVector;
 extern Option<bool, false> Sh4VectorLanes;
+extern Option<bool, false> Sh4TwoEntryDispatch;
+extern Option<bool, false> Sh4FollowBranches;
+extern Option<int, false> Sh4SelfLoops;
 #endif
 #endif
 
@@ -387,6 +390,7 @@ constexpr bool LimitFPS = true;
 extern Option<bool> DSPEnabled;
 #ifdef FLYCAST_A35
 extern Option<bool> StretchAudio;
+extern Option<bool> A35ThreadAffinity;
 extern Option<bool> StretchConcealment;
 #endif
 #ifdef FLYCAST_A35_AICA_DEFERRED
@@ -481,12 +485,17 @@ extern Option<bool> FloatVMUs;
 extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
 extern Option<bool> DeferRenderDoneWait;
+extern Option<bool> NewSwapIntervalDetector;
 #ifdef FLYCAST_A35_MALI
 extern Option<bool> MaliTiming;
 extern Option<bool> MaliTextureDescriptors;
 extern Option<bool> MaliHwDepth;
 extern Option<bool> MaliClearFrame;
 extern Option<bool> MaliSkipBinds;
+extern Option<bool> MaliDynRes;
+extern Option<int> MaliDynResBudget;
+extern Option<int> MaliDynResFloor;
+extern Option<int> MaliRenderWidth;
 #endif
 extern Option<bool> DelayFrameSwapping;	// Delay swapping frame until FB_R_SOF matches FB_W_SOF
 extern Option<bool> WidescreenGameHacks;

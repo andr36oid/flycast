@@ -44,7 +44,7 @@ void CommandPool::Init(size_t chainSize)
 	inFlightBuffers.resize(chainSize);
 	inFlightObjects.resize(chainSize);
 #ifdef FLYCAST_A35_MALI
-	if (config::MaliTiming)
+	if (config::MaliTiming || config::MaliDynRes)
 	{
 		const auto context = VulkanContext::Instance();
 		const auto physical = context->GetPhysicalDevice();
@@ -95,22 +95,28 @@ void CommandPool::BeginFrame()
 	vk::Result res = device.waitForFences(fences[index].get(), true, UINT64_MAX);
 #ifdef FLYCAST_A35_MALI
 	if (waitStart != 0)
-	{
 		__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanWait", "command_fence_us=%llu",
 				(unsigned long long)(gpu_probe::nowUs() - waitStart));
-		if (gpuQueries && pendingGpuPass[index] != nullptr)
+	if (gpuQueries && pendingGpuPass[index] != nullptr)
+	{
+		std::array<u64, 2> timestamps;
+		const vk::Result query = device.getQueryPoolResults(*gpuQueries, index * 2, timestamps.size(),
+				sizeof(timestamps), timestamps.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+		if (query == vk::Result::eSuccess)
 		{
-			std::array<u64, 2> timestamps;
-			const vk::Result query = device.getQueryPoolResults(*gpuQueries, index * 2, timestamps.size(),
-					sizeof(timestamps), timestamps.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
-			if (query == vk::Result::eSuccess)
-			{
-				const u64 ticks = (timestamps[1] - timestamps[0]) & gpuTimestampMask;
+			const u64 ticks = (timestamps[1] - timestamps[0]) & gpuTimestampMask;
+			const double microseconds = ticks * (double)gpuNanosecondsPerTick / 1000;
+			if (config::MaliTiming)
 				__android_log_print(ANDROID_LOG_INFO, "FlycastVulkanGpu", "pass=%s gpu_us=%.2f", pendingGpuPass[index],
-						ticks * (double)gpuNanosecondsPerTick / 1000);
+						microseconds);
+			// Screen passes are named "screen-clear" and "screen-load"
+			if (pendingGpuPass[index][0] == 's' && microseconds < 1000000.0)
+			{
+				lastScreenPassUs = (u32)microseconds;
+				screenPassSerial++;
 			}
-			pendingGpuPass[index] = nullptr;
 		}
+		pendingGpuPass[index] = nullptr;
 	}
 #endif
 	if (res != vk::Result::eSuccess)
@@ -127,7 +133,7 @@ void CommandPool::BeginFrame()
 #ifdef FLYCAST_A35_MALI
 void CommandPool::StartGpuTimer(vk::CommandBuffer buffer, const char *pass)
 {
-	if (gpuQueries && config::MaliTiming)
+	if (gpuQueries && (config::MaliTiming || config::MaliDynRes))
 	{
 		buffer.resetQueryPool(*gpuQueries, index * 2, 2);
 		buffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *gpuQueries, index * 2);

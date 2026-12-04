@@ -36,6 +36,11 @@ public:
 #ifdef FLYCAST_A35_MALI
 	void StartGpuTimer(vk::CommandBuffer buffer, const char *pass);
 	void StopGpuTimer(vk::CommandBuffer buffer);
+	// Last finished screen pass. Returns a counter that changes with every new result.
+	u32 GetLastScreenPass(u32& microseconds) const {
+		microseconds = lastScreenPassUs;
+		return screenPassSerial;
+	}
 #endif
 
 	int GetIndex() const {
@@ -63,5 +68,7 @@ private:
 	std::vector<const char *> pendingGpuPass;
 	u64 gpuTimestampMask = 0;
 	float gpuNanosecondsPerTick = 0;
+	u32 lastScreenPassUs = 0;
+	u32 screenPassSerial = 0;
 #endif
 };

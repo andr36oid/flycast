@@ -180,10 +180,12 @@ void common_linux_setup()
 void os_SetThreadName(const char *name)
 {
 #ifdef __linux__
-	if (strlen(name) > 16)
+	// The kernel takes 15 characters plus the terminator; longer names fail with ERANGE.
+	char tmp[16];
+	if (strlen(name) > 15)
 	{
-		static char tmp[17];
-		strncpy(tmp, name, 16);
+		strncpy(tmp, name, 15);
+		tmp[15] = 0;
 		name = tmp;
 	}
 	pthread_setname_np(pthread_self(), name);

@@ -108,7 +108,9 @@ public:
 	void BeginRenderPass();
 	void EndFrame(vk::CommandBuffer cmdBuffer = vk::CommandBuffer());
 	void Present() noexcept;
-	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept;
+	// uMax and vMax: part of the image that holds the picture
+	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+			float uMax = 1.f, float vMax = 1.f) noexcept;
 	void PresentLastFrame();
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height);
 
@@ -277,6 +279,8 @@ private:
 	vk::ImageView lastFrameView;
 	vk::Extent2D lastFrameExtent;
 	float lastFrameAR = 0.f;
+	float lastFrameUMax = 1.f;
+	float lastFrameVMax = 1.f;
 
 	std::unique_ptr<VulkanOverlay> overlay;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;

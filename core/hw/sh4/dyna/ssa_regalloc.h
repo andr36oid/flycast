@@ -25,7 +25,9 @@
 #include "ssa.h"
 
 #include <deque>
+#include <algorithm>
 #include <map>
+#include <set>
 #include <vector>
 
 #define ssa_printf(...) DEBUG_LOG(DYNAREC, __VA_ARGS__)
@@ -146,6 +148,216 @@ public:
 			PreloadLiveIn(op->rs3, keepFreeGregs, keepFreeFregs);
 		}
 	}
+
+	// Self-loop blocks ("the conditional branch at the end targets the block's
+	// own start"). PlanLoop() decides whether the block can iterate with its
+	// guest registers kept in host registers and, if so, gives every such
+	// register one host register for the whole block ("pinned"). A pinned
+	// register is never spilled, never hard flushed and never written back by
+	// the per-op logic, so the mapping at the back edge is the mapping at the
+	// loop head by construction. No moves are needed at the back edge.
+	//
+	// Registers touched by a wide (vector) operand are read and written
+	// through the context by the backend. They are left to the normal
+	// allocation: written back inside the iteration, reloaded on first use.
+	// So are the least used registers when there are more than fit.
+	//
+	// Must be called right after DoAlloc() and before any code is emitted.
+	// Returns LoopOk or the reason for rejecting. Emits nothing.
+	enum LoopPlanResult { LoopOk, LoopBadOp, LoopControlReg, LoopTooManyGregs, LoopTooManyFregs, LoopEmpty };
+
+	LoopPlanResult PlanLoop()
+	{
+		verify(reg_alloced.empty() && pinned.empty());
+		if (block == nullptr || block->oplist.empty())
+			return LoopEmpty;
+
+		struct RegUse { bool liveIn; bool written; u32 count; };
+		std::map<Sh4RegType, RegUse> uses;	// registers with a scalar operand, in guest register order
+		std::set<Sh4RegType> unpinned;		// registers left to the normal allocation
+
+		for (shil_opcode& op : block->oplist)
+		{
+			if (!IsLoopSafeOp(op.op))
+				return LoopBadOp;
+			const shil_param *sources[] = { &op.rs1, &op.rs2, &op.rs3 };
+			for (const shil_param *param : sources)
+			{
+				if (!param->is_reg())
+					continue;
+				for (u32 i = 0; i < param->count(); i++)
+				{
+					Sh4RegType reg = (Sh4RegType)(param->_reg + i);
+					if (IsLoopControlReg(reg))
+						return LoopControlReg;
+					if (param->count() > MaxVecSize)
+						unpinned.insert(reg);
+					else
+					{
+						auto it = uses.find(reg);
+						if (it == uses.end())
+							uses[reg] = { true, false, 1 };
+						else
+						{
+							if (!it->second.written)
+								it->second.liveIn = true;
+							it->second.count++;
+						}
+					}
+				}
+			}
+			const shil_param *dests[] = { &op.rd, &op.rd2 };
+			for (const shil_param *param : dests)
+			{
+				if (!param->is_reg())
+					continue;
+				// The backend keeps the delayed branch condition in its own register
+				if (op.op == shop_jcond && param == &op.rd)
+					continue;
+				for (u32 i = 0; i < param->count(); i++)
+				{
+					Sh4RegType reg = (Sh4RegType)(param->_reg + i);
+					if (IsLoopControlReg(reg))
+						return LoopControlReg;
+					if (param->count() > MaxVecSize)
+						unpinned.insert(reg);
+					else
+					{
+						auto it = uses.find(reg);
+						if (it == uses.end())
+							uses[reg] = { false, true, 1 };
+						else
+						{
+							it->second.written = true;
+							it->second.count++;
+						}
+					}
+				}
+			}
+		}
+
+		// Pin the most used registers of each class. Every unpinned scalar
+		// operand of a single op must still find a host register, so that
+		// many are held back. Unpinned registers are correct at the back
+		// edge without help: the normal rules store them inside the
+		// iteration and the code after the loop head loads them again.
+		bool anyPinned = false;
+		for (int cls = 0; cls < 2; cls++)
+		{
+			const bool floats = cls == 1;
+			const size_t pool = floats ? host_fregs.size() : host_gregs.size();
+			std::vector<Sh4RegType> order;
+			for (const auto& use : uses)
+				if (IsFloat(use.first) == floats && unpinned.count(use.first) == 0)
+					order.push_back(use.first);
+			std::stable_sort(order.begin(), order.end(), [&uses](Sh4RegType a, Sh4RegType b) {
+				return uses[a].count > uses[b].count;
+			});
+			for (;;)
+			{
+				size_t reserve = 0;
+				for (shil_opcode& op : block->oplist)
+				{
+					size_t need = 0;
+					const shil_param *params[] = { &op.rs1, &op.rs2, &op.rs3, &op.rd, &op.rd2 };
+					for (const shil_param *param : params)
+					{
+						if (!param->is_reg() || param->count() > MaxVecSize)
+							continue;
+						if (op.op == shop_jcond && param == &op.rd)
+							continue;
+						for (u32 i = 0; i < param->count(); i++)
+						{
+							Sh4RegType reg = (Sh4RegType)(param->_reg + i);
+							if (IsFloat(reg) == floats && unpinned.count(reg) != 0)
+								need++;
+						}
+					}
+					reserve = std::max(reserve, need);
+				}
+				if (order.size() + reserve <= pool)
+					break;
+				if (order.empty())
+					return floats ? LoopTooManyFregs : LoopTooManyGregs;
+				// Drop the least used one and try again
+				unpinned.insert(order.back());
+				order.pop_back();
+			}
+			anyPinned = anyPinned || !order.empty();
+		}
+		if (!anyPinned)
+			return LoopTooManyGregs;
+
+		for (const auto& use : uses)
+		{
+			const Sh4RegType reg = use.first;
+			if (unpinned.count(reg) != 0)
+				continue;
+			u32 host_reg;
+			if (IsFloat(reg))
+			{
+				host_reg = host_fregs.back();
+				host_fregs.pop_back();
+			}
+			else
+			{
+				host_reg = host_gregs.back();
+				host_gregs.pop_back();
+			}
+			reg_alloced[reg] = { host_reg, 0, false, false };
+			pinned[reg] = { use.second.liveIn, use.second.written };
+		}
+		return LoopOk;
+	}
+
+	// Emit the loads of the pinned registers whose entry value is read.
+	// Goes after the block's entry code, right before the loop head label.
+	void LoopPreload()
+	{
+		for (const auto& pin : pinned)
+		{
+			if (!pin.second.liveIn)
+				continue;
+			const u32 host_reg = reg_alloced[pin.first].host_reg;
+			if (IsFloat(pin.first))
+				Preload_FPU(pin.first, (nregf_t)host_reg);
+			else
+				Preload(pin.first, (nreg_t)host_reg);
+		}
+	}
+
+	// Emit the stores of every pinned register the block writes. Goes on the
+	// way out of the loop. Every op of the block has run at least once by
+	// then, so each of these host registers holds the current guest value.
+	void LoopWriteback()
+	{
+		for (const auto& pin : pinned)
+		{
+			if (!pin.second.written)
+				continue;
+			const u32 host_reg = reg_alloced[pin.first].host_reg;
+			if (IsFloat(pin.first))
+				Writeback_FPU(pin.first, (nregf_t)host_reg);
+			else
+				Writeback(pin.first, (nreg_t)host_reg);
+		}
+	}
+
+	bool IsPinned(Sh4RegType reg) const
+	{
+		return pinned.find(reg) != pinned.end();
+	}
+
+	// Host register of a pinned integer guest register
+	bool PinnedHostReg(Sh4RegType reg, nreg_t& host) const
+	{
+		if (IsFloat(reg) || !IsPinned(reg))
+			return false;
+		host = (nreg_t)reg_alloced.find(reg)->second.host_reg;
+		return true;
+	}
+
+	size_t PinnedCount() const { return pinned.size(); }
 
 	void OpEnd(shil_opcode* op)
 	{
@@ -279,6 +491,10 @@ public:
 	void Cleanup() {
 		verify(final_opend || block->oplist.empty());
 		final_opend = false;
+		// Pinned registers were stored by LoopWriteback()
+		for (const auto& pin : pinned)
+			verify(!reg_alloced[pin.first].write_back);
+		pinned.clear();
 		FlushAllRegs(true);
 		verify(reg_alloced.empty());
 		verify(pending_flushes.empty());
@@ -368,6 +584,7 @@ private:
 			WriteBackReg(reg->first, reg->second);
 			if (hard)
 			{
+				verify(pinned.empty() || !IsPinned(reg_num));
 				u32 host_reg = reg->second.host_reg;
 				reg_alloced.erase(reg);
 				if (IsFloat(reg_num))
@@ -443,6 +660,10 @@ private:
 
 	bool NeedsWriteBack(Sh4RegType reg, u32 version)
 	{
+		// Stored on the way out of the loop only. PlanLoop() made sure no op
+		// of the block reads this register from the context.
+		if (IsPinned(reg))
+			return false;
 		for (size_t i = opnum + 1; i < block->oplist.size(); i++)
 		{
 			shil_opcode* op = &block->oplist[i];
@@ -528,6 +749,8 @@ private:
 		{
 			if (IsFloat(reg.first) != freg)
 				continue;
+			if (IsPinned(reg.first))
+				continue;
 			// Don't spill already spilled regs
 			bool pending = false;
 			for (auto& pending_reg : pending_flushes)
@@ -594,6 +817,46 @@ private:
 				host_gregs.push_front((nreg_t)host_reg);
 			pending_flushes.push_back(spilled_reg);
 		}
+	}
+
+	// Ops the backend compiles without reading or writing scalar guest
+	// registers through the context, without leaving the block and without
+	// raising a guest exception when the MMU is off. fipr and ftrv use the
+	// context for their vector operands only: PlanLoop() does not pin those.
+	static bool IsLoopSafeOp(shilop op)
+	{
+		switch (op)
+		{
+		case shop_mov32: case shop_mov64:
+		case shop_jcond:
+		case shop_readm: case shop_writem: case shop_pref:
+		case shop_and: case shop_or: case shop_xor: case shop_not:
+		case shop_add: case shop_sub: case shop_neg:
+		case shop_shl: case shop_shr: case shop_sar: case shop_ror:
+		case shop_adc: case shop_sbc: case shop_negc:
+		case shop_rocl: case shop_rocr: case shop_swaplb: case shop_xtrct:
+		case shop_shld: case shop_shad:
+		case shop_ext_s8: case shop_ext_s16:
+		case shop_mul_u16: case shop_mul_s16: case shop_mul_i32:
+		case shop_mul_u64: case shop_mul_s64:
+		case shop_test: case shop_seteq: case shop_setge: case shop_setgt:
+		case shop_setae: case shop_setab:
+		case shop_fadd: case shop_fsub: case shop_fmul: case shop_fdiv:
+		case shop_fabs: case shop_fneg: case shop_fsqrt: case shop_fmac:
+		case shop_fsetgt: case shop_fseteq:
+		case shop_cvt_f2i_t: case shop_cvt_i2f_n: case shop_cvt_i2f_z:
+		case shop_fipr: case shop_ftrv:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	// Registers with side effects or a second meaning for the dispatcher
+	static bool IsLoopControlReg(Sh4RegType reg)
+	{
+		return reg == reg_sr_status || reg == reg_fpscr || reg == reg_old_fpscr || reg == reg_pc_dyn
+				|| (reg >= reg_r0_Bank && reg <= reg_r7_Bank);
 	}
 
 	static bool IsPreloadSafeOp(shilop op)
@@ -740,6 +1003,11 @@ private:
 	std::deque<nregf_t> host_fregs;
 	std::vector<Sh4RegType> pending_flushes;
 	std::map<Sh4RegType, reg_alloc> reg_alloced;
+	struct pinned_reg {
+		bool liveIn;	// read before it is written: loaded ahead of the loop head
+		bool written;	// stored on the way out of the loop
+	};
+	std::map<Sh4RegType, pinned_reg> pinned;
 	int opnum = 0;
 
 	bool final_opend = false;

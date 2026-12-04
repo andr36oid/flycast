@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "emulator.h"
+#include "oslib/thread_affinity.h"
 #include "types.h"
 #include "stdclass.h"
 #include "cfg/option.h"
@@ -1008,6 +1009,8 @@ void Emulator::start()
 		threadResult = std::async(std::launch::async, [this] {
 				ThreadName _("Flycast-emu");
 				InitAudio();
+				// After InitAudio so the audio callback thread does not inherit the core.
+				oslib::pinThisThread(oslib::BusyThread::Emu);
 
 				try {
 					while (state == Running || singleStep || stepRangeTo != 0)

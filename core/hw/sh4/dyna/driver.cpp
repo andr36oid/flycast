@@ -108,6 +108,7 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
 	pBranchBlock=pNextBlock=0;
 	code=0;
 	has_jcond=false;
+	self_loop = false;
 	BranchBlock = NullAddress;
 	NextBlock = NullAddress;
 	BlockType = BET_SCL_Intr;
@@ -307,6 +308,35 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 		{
 			verify(rbi->relink_data == 0 || rbi->pBranchBlock == NULL);
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+			if (rbi->twoEntryDispatch)
+			{
+				if (rbi->relink_data == 0)
+				{
+					RuntimeBlockInfoPtr next = bm_GetBlock(Sh4cntx.pc);
+					// Temporary blocks can be cleared without removing incoming links.
+					if (next == nullptr || rbi->temp_block || next->temp_block
+							|| (rbi->pBranchBlock != nullptr && rbi->pNextBlock != nullptr))
+					{
+						for (RuntimeBlockInfo **entry : { &rbi->pBranchBlock, &rbi->pNextBlock })
+						{
+							if (*entry == nullptr)
+								continue;
+							(*entry)->RemRef(rbi);
+							*entry = nullptr;
+						}
+						rbi->relink_data = 1;
+					}
+					else if (next.get() != rbi->pBranchBlock && next.get() != rbi->pNextBlock)
+					{
+						RuntimeBlockInfo*& entry = rbi->pBranchBlock == nullptr ? rbi->pBranchBlock : rbi->pNextBlock;
+						entry = next.get();
+						next->AddRef(rbi);
+					}
+				}
+			}
+			else
+#endif
 			if (rbi->pBranchBlock != NULL)
 			{
 				rbi->pBranchBlock->RemRef(rbi);
@@ -355,6 +385,9 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 void Sh4Recompiler::Reset(bool hard)
 {
 	super::Reset(hard);
+	if (hard)
+		// in case ram base has changed
+		sh4Dynarec->init(*getContext(), codeBuffer);
 	ResetCache();
 	if (hard)
 		bm_Reset();

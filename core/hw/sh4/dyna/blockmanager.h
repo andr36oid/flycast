@@ -40,9 +40,14 @@ struct RuntimeBlockInfo
 	u32 relink_offset;
 	u32 relink_data;
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+	bool twoEntryDispatch = false;
+#endif
 	BlockEndType BlockType;
 	bool has_jcond;
 	bool read_only;
+	// The conditional branch that ends the block targets the block's own start
+	bool self_loop;
 
 	std::vector<shil_opcode> oplist;
 	//predecessors references
