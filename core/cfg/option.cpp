@@ -39,6 +39,8 @@ Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
 Option<bool, false> Sh4TwoEntryDispatch("Sh4TwoEntryDispatch", false);
 Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
 Option<int, false> Sh4SelfLoops("Sh4SelfLoops", 0);
+// 0 off, 1 compile the geometry region, 2 audit the block compiler, 3 audit the region.
+Option<int, false> Sh4GeometryRegion("Sh4GeometryRegion", 0);
 #endif
 
 // General

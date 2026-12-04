@@ -365,6 +365,7 @@ extern Option<bool, false> Sh4VectorLanes;
 extern Option<bool, false> Sh4TwoEntryDispatch;
 extern Option<bool, false> Sh4FollowBranches;
 extern Option<int, false> Sh4SelfLoops;
+extern Option<int, false> Sh4GeometryRegion;
 #endif
 #endif
 

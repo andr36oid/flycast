@@ -24,7 +24,10 @@
 #ifndef _M_ARM64
 #include <unistd.h>
 #endif
+#include <algorithm>
+#include <array>
 #include <map>
+#include <set>
 
 #include <aarch64/macro-assembler-aarch64.h>
 using namespace vixl::aarch64;
@@ -57,6 +60,7 @@ struct DynaRBI : RuntimeBlockInfo
 	Condition exitFlags = al;
 	bool dynamicLink = false;
 	bool inlineDispatch = false;
+	bool geometryRegion = false;
 	// Self-loop block: offsets from the start of the block's code.
 	// loopEdgeOffset is the one instruction that is patched when the block
 	// is linked to or unlinked from itself. 0 if not a self-loop block.
@@ -94,6 +98,121 @@ void dumpArm64SelfLoopStats(FILE *file)
 			(unsigned long long)s.candidates, (unsigned long long)s.compiled, (unsigned long long)s.notEligible,
 			(unsigned long long)s.rejected[1], (unsigned long long)s.rejected[2], (unsigned long long)s.rejected[3],
 			(unsigned long long)s.rejected[4], (unsigned long long)s.pinnedRegs, (unsigned long long)s.iterations);
+}
+#endif
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+namespace
+{
+constexpr u32 geometryHead = 0x8c101bc4;
+constexpr u32 geometryEnd = 0x8c101c7c;
+constexpr size_t geometryBlockCount = 18;
+constexpr u32 geometryInstructionCount = 126;
+constexpr std::array<Sh4RegType, 3> geometryRegisters{ reg_r4, reg_r6, reg_r14 };
+
+bool isGeometryPC(u32 pc)
+{
+	return pc >= geometryHead && pc < geometryEnd && (pc & 1) == 0;
+}
+
+bool geometryOptionsAllowed()
+{
+	return !mmu_enabled() && usesCycleRegister() && !config::Sh4FollowBranches
+			&& !config::Sh4IdleSkip && settings.content.gameId == "RDC-0140";
+}
+
+std::array<u32, 2> geometrySuccessors(const RuntimeBlockInfo& block)
+{
+	if (block.BlockType == BET_StaticJump)
+		return { block.BranchBlock, NullAddress };
+	if (BET_GET_CLS(block.BlockType) == BET_CLS_COND)
+		return { block.BranchBlock, block.NextBlock };
+	return { NullAddress, NullAddress };
+}
+
+using GeometryBlocks = std::vector<std::unique_ptr<RuntimeBlockInfo>>;
+
+GeometryBlocks decodeGeometryRegion(const RuntimeBlockInfo& entry)
+{
+	GeometryBlocks blocks;
+	std::vector<u32> pending{ geometryHead };
+	for (size_t i = 0; i < pending.size(); ++i)
+	{
+		if (pending.size() > 32)
+			return {};
+		auto block = std::make_unique<RuntimeBlockInfo>();
+		if (!block->Setup(pending[i], entry.fpu_cfg))
+			return {};
+		// Setup registered this temporary decode on the code page. The real
+		// entry keeps that page protected; the temporary object owns no link.
+		block->Discard();
+		if (!block->read_only || block->vaddr + block->sh4_code_size > geometryEnd)
+			continue;
+		for (u32 next : geometrySuccessors(*block))
+			if (isGeometryPC(next) && std::find(pending.begin(), pending.end(), next) == pending.end())
+				pending.push_back(next);
+		blocks.push_back(std::move(block));
+	}
+
+	// All decoded nodes are reachable from the head. Retain the ones that
+	// can also reach the head, leaving the other successors as side exits.
+	std::set<u32> returning{ geometryHead };
+	size_t previous;
+	do
+	{
+		previous = returning.size();
+		for (const auto& block : blocks)
+			for (u32 next : geometrySuccessors(*block))
+				if (returning.count(next) != 0)
+					returning.insert(block->vaddr);
+	} while (returning.size() != previous);
+	blocks.erase(std::remove_if(blocks.begin(), blocks.end(), [&returning](const auto& block) {
+		return returning.count(block->vaddr) == 0;
+	}), blocks.end());
+	std::sort(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) { return a->vaddr < b->vaddr; });
+
+	u32 instructions = 0;
+	for (const auto& block : blocks)
+	{
+		if (!Arm64RegAlloc::CanPinRegionRegisters(*block, geometryRegisters))
+		{
+			NOTICE_LOG(DYNAREC, "SH4 geometry region cannot carry registers through %08x", block->vaddr);
+			return {};
+		}
+		instructions += block->guest_opcodes;
+	}
+	if (blocks.size() != geometryBlockCount || instructions != geometryInstructionCount
+			|| blocks.front()->vaddr != geometryHead || blocks.back()->vaddr != geometryEnd - 4)
+	{
+		NOTICE_LOG(DYNAREC, "SH4 geometry region shape differs: %zu blocks, %u instructions", blocks.size(), instructions);
+		return {};
+	}
+	return blocks;
+}
+
+// Record guest architectural state, plus the store queues, before each
+// block. The ordinary and region audit modes use the same signature from
+// separate savestate replays, so MMIO and FIFO writes are never replayed
+// on a live machine to make the comparison.
+void auditGeometryBlock(u32 pc, s32 cycles, const Sh4Context *ctx)
+{
+	constexpr unsigned maxSamples = 256;
+	static unsigned sample = 0;
+	if (sample == maxSamples || (sample == 0 && pc != geometryHead))
+		return;
+	u64 hash = 14695981039346656037ull;
+	const auto mix = [&hash](const void *data, size_t size) {
+		const u8 *bytes = static_cast<const u8 *>(data);
+		for (size_t i = 0; i < size; ++i)
+			hash = (hash ^ bytes[i]) * 1099511628211ull;
+	};
+	mix(ctx, offsetof(Sh4Context, pc));
+	const u32 sr = ctx->sr.getFull();
+	mix(&sr, sizeof(sr));
+	mix(&ctx->fpscr, sizeof(ctx->fpscr));
+	NOTICE_LOG(DYNAREC, "SH4 geometry audit %u pc=%08x cycles=%d state=%016llx",
+			++sample, pc, cycles, (unsigned long long)hash);
+}
 }
 #endif
 
@@ -392,122 +511,16 @@ public:
 	}
 #endif
 
-	void compileBlock(RuntimeBlockInfo* block, bool force_checks, bool optimise)
+	void emitBlockOps(RuntimeBlockInfo *block, bool optimise, bool keepBranchState, bool region)
 	{
-		//printf("REC-ARM64 compiling %08x\n", block->addr);
-		jitWriteProtect(codeBuffer, false);
-		this->block = block;
-		CheckBlock(force_checks, block);
-		
-		// run register allocator
-		regalloc.DoAlloc(block);
-
-#ifdef FLYCAST_A35_FIGHT_JIT
-		// A block that branches back to its own start can iterate with its
-		// guest registers left in host registers. Not for blocks that compare
-		// their guest code at entry (the back edge would skip the compare).
-		bool selfLoop = false;
-		if (config::Sh4SelfLoops != 0 && block->self_loop && !mmu_enabled())
-		{
-			selfLoopStats.candidates++;
-			if (!optimise || force_checks || !usesCycleRegister() || block->temp_block
-					|| block->guest_cycles >= 4096 || block->oplist.size() > 96)
-				selfLoopStats.notEligible++;
-			else
-			{
-				const auto plan = regalloc.PlanLoop();
-				selfLoopStats.rejected[plan]++;
-				selfLoop = plan == Arm64RegAlloc::LoopOk;
-				if (selfLoop)
-				{
-					selfLoopStats.compiled++;
-					selfLoopStats.pinnedRegs += regalloc.PinnedCount();
-				}
-			}
-		}
-		Label loopHead;
-#endif
-
-		// scheduler
-		const Register& cycles = usesCycleRegister() ? w26 : w1;
-		if (!usesCycleRegister())
-			LoadCycleCounter(w1);
-		Label cycles_remaining;
-#ifdef FLYCAST_A35
-		// Keep the common path free of taken branches: the scheduler call is
-		// placed after the block's exit code. tbnz reaches 32 KB, so long
-		// blocks use a compare and b.lt instead.
-		Label cycles_exhausted;
-		const bool coldSchedulerCall = useAuditJit(ColdScheduler) && !mmu_enabled();
-		if (coldSchedulerCall)
-		{
-			if (block->oplist.size() <= 100)
-				Tbnz(cycles, 31, &cycles_exhausted);
-			else
-			{
-				Cmp(cycles, 0);
-				B(&cycles_exhausted, lt);
-			}
-		}
-		else
-#endif
-		{
-			Tbz(cycles, 31, &cycles_remaining);
-			Mov(w0, block->vaddr);
-			if (usesCycleRegister())
-				Mov(w1, cycles);
-			GenCall(arm64_intc_sched);
-			Mov(cycles, w0);
-		}
-		Bind(&cycles_remaining);
-
-		Sub(cycles, cycles, block->guest_cycles);
-		if (!usesCycleRegister())
-			StoreCycleCounter(w1);
-#ifdef FLYCAST_A35
-		// Issue the block's first guest register loads back to back so the
-		// in-order pipeline overlaps their latency.
-#ifdef FLYCAST_A35_FIGHT_JIT
-		if (selfLoop)
-		{
-			// Entry only: the back edge jumps to loopHead with these loaded
-			regalloc.LoopPreload();
-			Bind(&loopHead);
-		}
-		else
-#endif
-		if (optimise && useAuditJit(PreloadLiveIns))
-			regalloc.PreloadLiveIns(8, 2, 2);
-#endif
-
-#ifdef FLYCAST_A35_FIGHT_JIT
-		// A self-loop always keeps the delayed branch condition in w29: the
-		// synthetic pc_dyn register is then never allocated or stored.
-		const bool keepBranchState = (config::Sh4BranchState || selfLoop) && !mmu_enabled();
-		auto& armBlock = *static_cast<DynaRBI *>(block);
-		armBlock.dynamicLink = config::Sh4DynamicLink && !mmu_enabled();
-		block->twoEntryDispatch = armBlock.dynamicLink && config::Sh4TwoEntryDispatch;
-		armBlock.inlineDispatch = useAuditJit(InlineDispatch) && !mmu_enabled();
-		// In a non-delayed conditional block the final comparison can feed
-		// the exit directly. The allocator still writes the architectural T bit.
-		if (keepBranchState && BET_GET_CLS(block->BlockType) == BET_CLS_COND
-				&& !block->has_jcond && !block->oplist.empty())
-		{
-			const shil_opcode& last = block->oplist.back();
-			if (last.rd.is_reg() && last.rd._reg == reg_sr_T)
-			{
-				static const Condition conditions[] = { eq, eq, ge, gt, hs, hi };
-				auto& flags = armBlock.exitFlags;
-				if (last.op >= shop_test && last.op <= shop_setab)
-					flags = conditions[last.op - shop_test];
-				else if (last.op == shop_fsetgt || last.op == shop_fseteq)
-					flags = last.op == shop_fsetgt ? gt : eq;
-			}
-		}
-#endif
 		for (size_t i = 0; i < block->oplist.size(); i++)
 		{
 			shil_opcode& op  = block->oplist[i];
+#ifdef FLYCAST_A35_FIGHT_JIT
+			// Memory handlers and host faults may need the architectural state.
+			if (region && (op.op == shop_readm || op.op == shop_writem || op.op == shop_pref))
+				regalloc.LoopWriteback();
+#endif
 #ifdef FLYCAST_A35_JIT_MAP
 			op.host_offs = GetBuffer()->GetCursorOffset();
 #endif
@@ -1433,6 +1446,130 @@ public:
 			}
 			regalloc.OpEnd(&op);
 		}
+	}
+
+	void compileBlock(RuntimeBlockInfo* block, bool force_checks, bool optimise)
+	{
+		//printf("REC-ARM64 compiling %08x\n", block->addr);
+		jitWriteProtect(codeBuffer, false);
+		this->block = block;
+		CheckBlock(force_checks, block);
+
+		// run register allocator
+		regalloc.DoAlloc(block);
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+		// A block that branches back to its own start can iterate with its
+		// guest registers left in host registers. Not for blocks that compare
+		// their guest code at entry (the back edge would skip the compare).
+		bool selfLoop = false;
+		if (config::Sh4SelfLoops != 0 && block->self_loop && !mmu_enabled())
+		{
+			selfLoopStats.candidates++;
+			if (!optimise || force_checks || !usesCycleRegister() || block->temp_block
+					|| block->guest_cycles >= 4096 || block->oplist.size() > 96)
+				selfLoopStats.notEligible++;
+			else
+			{
+				const auto plan = regalloc.PlanLoop();
+				selfLoopStats.rejected[plan]++;
+				selfLoop = plan == Arm64RegAlloc::LoopOk;
+				if (selfLoop)
+				{
+					selfLoopStats.compiled++;
+					selfLoopStats.pinnedRegs += regalloc.PinnedCount();
+				}
+			}
+		}
+		Label loopHead;
+#endif
+
+		// scheduler
+		const Register& cycles = usesCycleRegister() ? w26 : w1;
+		if (!usesCycleRegister())
+			LoadCycleCounter(w1);
+		Label cycles_remaining;
+#ifdef FLYCAST_A35
+		// Keep the common path free of taken branches: the scheduler call is
+		// placed after the block's exit code. tbnz reaches 32 KB, so long
+		// blocks use a compare and b.lt instead.
+		Label cycles_exhausted;
+		const bool coldSchedulerCall = useAuditJit(ColdScheduler) && !mmu_enabled();
+		if (coldSchedulerCall)
+		{
+			if (block->oplist.size() <= 100)
+				Tbnz(cycles, 31, &cycles_exhausted);
+			else
+			{
+				Cmp(cycles, 0);
+				B(&cycles_exhausted, lt);
+			}
+		}
+		else
+#endif
+		{
+			Tbz(cycles, 31, &cycles_remaining);
+			Mov(w0, block->vaddr);
+			if (usesCycleRegister())
+				Mov(w1, cycles);
+			GenCall(arm64_intc_sched);
+			Mov(cycles, w0);
+		}
+		Bind(&cycles_remaining);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		const int regionMode = config::Sh4GeometryRegion;
+		// Region audit also visits ordinary blocks after a cycle-budget exit.
+		if ((regionMode == 2 || regionMode == 3) && isGeometryPC(block->vaddr) && geometryOptionsAllowed())
+			emitGeometryAudit(block->vaddr);
+#endif
+
+		Sub(cycles, cycles, block->guest_cycles);
+		if (!usesCycleRegister())
+			StoreCycleCounter(w1);
+#ifdef FLYCAST_A35
+		// Issue the block's first guest register loads back to back so the
+		// in-order pipeline overlaps their latency.
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (selfLoop)
+		{
+			// Entry only: the back edge jumps to loopHead with these loaded
+			regalloc.LoopPreload();
+			Bind(&loopHead);
+		}
+		else
+#endif
+		if (optimise && useAuditJit(PreloadLiveIns))
+			regalloc.PreloadLiveIns(8, 2, 2);
+#endif
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+		// A self-loop always keeps the delayed branch condition in w29: the
+		// synthetic pc_dyn register is then never allocated or stored.
+		const bool keepBranchState = (config::Sh4BranchState || selfLoop) && !mmu_enabled();
+		auto& armBlock = *static_cast<DynaRBI *>(block);
+		armBlock.dynamicLink = config::Sh4DynamicLink && !mmu_enabled();
+		block->twoEntryDispatch = armBlock.dynamicLink && config::Sh4TwoEntryDispatch;
+		armBlock.inlineDispatch = useAuditJit(InlineDispatch) && !mmu_enabled();
+		// In a non-delayed conditional block the final comparison can feed
+		// the exit directly. The allocator still writes the architectural T bit.
+		if (keepBranchState && BET_GET_CLS(block->BlockType) == BET_CLS_COND
+				&& !block->has_jcond && !block->oplist.empty())
+		{
+			const shil_opcode& last = block->oplist.back();
+			if (last.rd.is_reg() && last.rd._reg == reg_sr_T)
+			{
+				static const Condition conditions[] = { eq, eq, ge, gt, hs, hi };
+				auto& flags = armBlock.exitFlags;
+				if (last.op >= shop_test && last.op <= shop_setab)
+					flags = conditions[last.op - shop_test];
+				else if (last.op == shop_fsetgt || last.op == shop_fseteq)
+					flags = last.op == shop_fsetgt ? gt : eq;
+			}
+		}
+#else
+		const bool keepBranchState = false;
+#endif
+		emitBlockOps(block, optimise, keepBranchState, false);
 #ifdef FLYCAST_A35_FIGHT_JIT
 		if (selfLoop)
 			genLoopBackEdge(armBlock, loopHead);
@@ -1463,6 +1600,106 @@ public:
 	}
 
 #ifdef FLYCAST_A35_FIGHT_JIT
+	void emitGeometryAudit(u32 pc)
+	{
+		Mov(w0, pc);
+		Mov(w1, w26);
+		Mov(x2, x28);
+		GenCallRuntime(auditGeometryBlock);
+	}
+
+	bool compileGeometryRegion(DynaRBI *entry, bool forceChecks, bool optimise)
+	{
+		const int mode = config::Sh4GeometryRegion;
+		if ((mode != 1 && mode != 3) || entry->vaddr != geometryHead || !geometryOptionsAllowed()
+				|| forceChecks || !optimise || entry->temp_block || !sh4ctx.CpuRunning)
+			return false;
+		GeometryBlocks blocks = decodeGeometryRegion(*entry);
+		if (blocks.empty())
+			return false;
+
+		jitWriteProtect(codeBuffer, false);
+		std::array<Label, geometryBlockCount> bodyLabels;
+		Label budgetReady;
+		Tbz(w26, 31, &budgetReady);
+		Mov(w0, entry->vaddr);
+		Mov(w1, w26);
+		GenCall(arm64_intc_sched);
+		Mov(w26, w0);
+		Bind(&budgetReady);
+
+		// The region spans one protected guest page. If a guest write
+		// invalidates it, leave through the normal dispatcher before running
+		// any further in-region block.
+		extern bool *unprotected_pages;
+		const bool *writable = &unprotected_pages[(entry->addr & RAM_MASK) / PAGE_SIZE];
+		const auto emitEdge = [&](u32 next) {
+			const auto successor = std::find_if(blocks.begin(), blocks.end(), [next](const auto& block) {
+				return block->vaddr == next;
+			});
+			if (successor != blocks.end())
+			{
+				Label dispatch;
+				Tbnz(w26, 31, &dispatch);
+				Ldr(x9, reinterpret_cast<uintptr_t>(writable));
+				Ldrb(w9, MemOperand(x9));
+				Cbz(w9, &bodyLabels[successor - blocks.begin()]);
+				Bind(&dispatch);
+			}
+			regalloc.LoopWriteback();
+			Mov(w29, next);
+			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+			GenBranch(arm64_no_update);
+		};
+
+		for (size_t i = 0; i < blocks.size(); ++i)
+		{
+			this->block = blocks[i].get();
+			regalloc.DoAlloc(block);
+			regalloc.PinRegionRegisters(geometryRegisters);
+			if (i == 0)
+				regalloc.LoopPreload();
+			Bind(&bodyLabels[i]);
+			if (mode == 3)
+			{
+				regalloc.LoopWriteback();
+				emitGeometryAudit(block->vaddr);
+			}
+			Sub(w26, w26, block->guest_cycles);
+			emitBlockOps(block, optimise, true, true);
+
+			if (BET_GET_CLS(block->BlockType) == BET_CLS_COND)
+			{
+				Label notTaken;
+				const Register& condition = block->has_jcond ? w29 : w11;
+				if (!block->has_jcond)
+					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+				if (block->BlockType == BET_Cond_1)
+					Tbz(condition, 0, &notTaken);
+				else
+					Tbnz(condition, 0, &notTaken);
+				emitEdge(block->BranchBlock);
+				Bind(&notTaken);
+				emitEdge(block->NextBlock);
+			}
+			else
+				emitEdge(block->BranchBlock);
+
+			regalloc.Cleanup();
+		}
+
+		this->block = entry;
+		entry->sh4_code_size = geometryEnd - geometryHead;
+		entry->guest_opcodes = geometryInstructionCount;
+		entry->geometryRegion = true;
+		entry->relink_offset = (u32)GetBuffer()->GetCursorOffset();
+		Finalize();
+		jitWriteProtect(codeBuffer, true);
+		NOTICE_LOG(DYNAREC, "SH4 geometry region %08x: %zu blocks, %u instructions, %u host bytes",
+				entry->vaddr, blocks.size(), entry->guest_opcodes, entry->host_code_size);
+		return true;
+	}
+
 	// End of a self-loop block's body. Flags and w29 still hold the branch
 	// condition. Layout:
 	//     branch not taken        -> leave
@@ -3236,7 +3473,10 @@ public:
 
 		compiler = new Arm64Assembler(*sh4ctx, *codeBuffer);
 
-		compiler->compileBlock(block, smc_checks, optimise);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (!compiler->compileGeometryRegion(static_cast<DynaRBI *>(block), smc_checks, optimise))
+#endif
+			compiler->compileBlock(block, smc_checks, optimise);
 
 		delete compiler;
 		compiler = nullptr;
@@ -3403,6 +3643,10 @@ static Arm64Dynarec instance;
 
 u32 DynaRBI::Relink()
 {
+#ifdef FLYCAST_A35_FIGHT_JIT
+	if (geometryRegion)
+		return 0;
+#endif
 #ifndef NO_BLOCK_LINKING
 	//printf("DynaRBI::Relink %08x\n", this->addr);
 	jitWriteProtect(codeBuffer, false);

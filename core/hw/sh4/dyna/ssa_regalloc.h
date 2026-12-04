@@ -26,6 +26,7 @@
 
 #include <deque>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 #include <vector>
@@ -358,6 +359,42 @@ public:
 	}
 
 	size_t PinnedCount() const { return pinned.size(); }
+
+#ifdef FLYCAST_A35_FIGHT_JIT
+	// Use the same host registers for this guest set at each block entry.
+	// Versions remain local to each block's SSA allocation.
+	void PinRegionRegisters(const std::array<Sh4RegType, 3>& registers)
+	{
+		verify(reg_alloced.empty() && pinned.empty() && host_gregs.size() > registers.size());
+		for (Sh4RegType reg : registers)
+		{
+			reg_alloced[reg] = { (u32)host_gregs.back(), 0, false, false };
+			host_gregs.pop_back();
+			pinned[reg] = { true, true };
+		}
+	}
+
+	static bool CanPinRegionRegisters(const RuntimeBlockInfo& block, const std::array<Sh4RegType, 3>& registers)
+	{
+		for (const shil_opcode& op : block.oplist)
+		{
+			if (!IsLoopSafeOp(op.op))
+				return false;
+			std::set<Sh4RegType> localRegisters;
+			for (const shil_param *param : { &op.rs1, &op.rs2, &op.rs3, &op.rd, &op.rd2 })
+			{
+				if (!param->is_r32i() || (op.op == shop_jcond && param == &op.rd))
+					continue;
+				if (std::find(registers.begin(), registers.end(), param->_reg) == registers.end())
+					localRegisters.insert(param->_reg);
+			}
+			// x19–x25 are available when w26 holds the cycle budget.
+			if (localRegisters.size() + registers.size() > 7)
+				return false;
+		}
+		return true;
+	}
+#endif
 
 	void OpEnd(shil_opcode* op)
 	{
