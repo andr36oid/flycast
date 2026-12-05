@@ -672,6 +672,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		}
 		// reload settings so that all settings can be overridden
 		loadGameSpecificSettings();
+#ifndef LIBRETRO
+		NOTICE_LOG(BOOT, "pvr.DeferRenderDoneWait game=[%s] policy=%s enabled=%d",
+				settings.content.gameId.c_str(), config::DeferRenderDoneWait.get().c_str(),
+				(int)config::deferRenderDoneWaitEnabled());
+#endif
 		NetworkHandshake::init();
 		settings.input.fastForwardMode = false;
 		EventManager::event(Event::Start);

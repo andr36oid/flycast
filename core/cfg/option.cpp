@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "option.h"
+#include "game_defaults.h"
 #include "network/net_handshake.h"
 #include "debug/gdb_server.h"
 
@@ -122,7 +123,13 @@ Option<bool> Rotate90("rend.Rotate90");
 Option<bool> PerStripSorting("rend.PerStripSorting");
 // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
 // wait at the next StartRender instead. Screen renders only.
-Option<bool> DeferRenderDoneWait("pvr.DeferRenderDoneWait", false);
+OptionString DeferRenderDoneWait("pvr.DeferRenderDoneWait", "-1");
+
+bool deferRenderDoneWaitEnabled()
+{
+	return resolveDeferRenderDoneWait(settings.content.gameId, DeferRenderDoneWait.get());
+}
+
 Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
 #ifdef FLYCAST_A35_MALI
 Option<bool> MaliTiming("rend.MaliTiming", false);

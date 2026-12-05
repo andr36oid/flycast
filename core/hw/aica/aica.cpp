@@ -17,6 +17,7 @@
 #include "aica_batch.h"
 #endif
 #include "cfg/option.h"
+#include "cfg/game_defaults.h"
 #include "hw/gdrom/gdromv3.h"
 #include <memory>
 #endif
@@ -360,11 +361,8 @@ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 #ifdef FLYCAST_A35_AICA_DEFERRED
 	if (!workerConfigured && aicaBatch != nullptr)
 	{
-		const auto& gameId = settings.content.gameId;
-		const bool doa2 = gameId == "RDC-0140" || gameId == "T3601N"
-				|| gameId == "T8116D  50" || gameId == "T3602M";
 		const int policy = config::AicaWorker;
-		workerEnabled = policy < 0 ? doa2 : policy != 0;
+		workerEnabled = policy < 0 ? config::isDeadOrAlive2(settings.content.gameId) : policy != 0;
 		workerMode = static_cast<WorkerMode>(std::clamp<int>(config::AicaWorkerMode, 0, 3));
 		workerTickBatch = std::clamp<int>(config::AicaTickBatch, 1, 44);
 		aicaBatch->configure(workerMode == WorkerMode::DeferredSpin ? 80 : 0, config::AicaFastJoin);

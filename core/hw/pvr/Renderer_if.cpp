@@ -65,7 +65,7 @@ static void waitRenderEnd()
 	if (++renderDoneWaitFrames % 600 == 0)
 		NOTICE_LOG(PVR, "render_done_wait frames=%llu waits=%llu wait_ms=%llu deferred=%d",
 				(unsigned long long)renderDoneWaitFrames, (unsigned long long)renderDoneWaits,
-				(unsigned long long)(renderDoneWaitNs / 1000000), (int)config::DeferRenderDoneWait);
+				(unsigned long long)(renderDoneWaitNs / 1000000), (int)config::deferRenderDoneWaitEnabled());
 }
 
 // With pvr.DeferRenderDoneWait the SH4 continues after RENDER_DONE while the
@@ -718,7 +718,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 	if (pend_rend && config::ThreadedRendering)
 	{
 		// RTT and emulated framebuffers write VRAM that the game reads next: keep the join.
-		if (config::DeferRenderDoneWait && pendRendScreen && !ggpo::active())
+		if (pendRendScreen && !ggpo::active() && config::deferRenderDoneWaitEnabled())
 			renderWaitDeferred = true;
 		else
 			waitRenderEnd();

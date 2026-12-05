@@ -486,7 +486,12 @@ extern Option<bool> Fog;
 extern Option<bool> FloatVMUs;
 extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
-extern Option<bool> DeferRenderDoneWait;
+#ifndef LIBRETRO
+extern OptionString DeferRenderDoneWait;
+bool deferRenderDoneWaitEnabled();
+#else
+inline bool deferRenderDoneWaitEnabled() { return false; }
+#endif
 extern Option<bool> NewSwapIntervalDetector;
 #ifdef FLYCAST_A35_MALI
 extern Option<bool> MaliTiming;
