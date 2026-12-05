@@ -21,6 +21,9 @@
 #include "types.h"
 #include "stdclass.h"
 #include "cfg/option.h"
+#ifdef FLYCAST_A35_MALI
+#include "cfg/game_defaults.h"
+#endif
 #include "hw/aica/aica_if.h"
 #include "imgread/common.h"
 #include "hw/naomi/naomi_cart.h"
@@ -677,6 +680,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 				settings.content.gameId.c_str(), config::DeferRenderDoneWait.get().c_str(),
 				(int)config::deferRenderDoneWaitEnabled());
 #endif
+#ifdef FLYCAST_A35_MALI
+		NOTICE_LOG(BOOT, "A35 game settings [%s] depth=%d autoSkip=%d fastVector=%d",
+				settings.content.gameId.c_str(), (int)config::MaliHwDepth,
+				config::AutoSkipFrame.get(), (int)config::Sh4FastVector.get());
+#endif
 		NetworkHandshake::init();
 		settings.input.fastForwardMode = false;
 		EventManager::event(Event::Start);
@@ -881,6 +889,9 @@ void loadGameSpecificSettings()
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
+#ifdef FLYCAST_A35_MALI
+	config::setMaliHwDepthGameDefault(config::defaultMaliHwDepth(settings.content.gameId));
+#endif
 
 	if (config::GGPOEnable || settings.raHardcoreMode)
 		config::Sh4Clock.override(200);

@@ -496,7 +496,8 @@ extern Option<bool> NewSwapIntervalDetector;
 #ifdef FLYCAST_A35_MALI
 extern Option<bool> MaliTiming;
 extern Option<bool> MaliTextureDescriptors;
-extern Option<bool> MaliHwDepth;
+extern bool MaliHwDepth;
+void setMaliHwDepthGameDefault(bool enabled);
 extern Option<bool> MaliClearFrame;
 extern Option<bool> MaliSkipBinds;
 extern Option<bool> MaliDynRes;

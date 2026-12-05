@@ -135,7 +135,46 @@ Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
 Option<bool> MaliTiming("rend.MaliTiming", false);
 Option<bool> MaliTextureDescriptors("rend.MaliTextureDescriptors", false);
 // Hardware depth instead of gl_FragDepth so the GPU can reject hidden pixels before shading
-Option<bool> MaliHwDepth("rend.MaliHwDepth", false);
+bool MaliHwDepth = false;
+
+class MaliHwDepthPolicy : public OptionString
+{
+public:
+	MaliHwDepthPolicy() : OptionString("rend.MaliHwDepth", "-1") {}
+
+	void load() override
+	{
+		OptionString::load();
+		update();
+	}
+
+	void reset() override
+	{
+		OptionString::reset();
+		setGameDefault(false);
+	}
+
+	void setGameDefault(bool enabled)
+	{
+		gameDefault = enabled;
+		update();
+	}
+
+private:
+	void update()
+	{
+		MaliHwDepth = resolveGameToggle(get(), gameDefault);
+	}
+
+	bool gameDefault = false;
+};
+
+static MaliHwDepthPolicy maliHwDepthPolicy;
+
+void setMaliHwDepthGameDefault(bool enabled)
+{
+	maliHwDepthPolicy.setGameDefault(enabled);
+}
 // Clear the colour target at the start of every frame instead of loading the old one
 Option<bool> MaliClearFrame("rend.MaliClearFrame", false);
 Option<bool> MaliSkipBinds("rend.MaliSkipBinds", false);
