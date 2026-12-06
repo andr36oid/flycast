@@ -35,7 +35,7 @@ Option<bool, false> Sh4PairedFloatStore("Sh4PairedFloatStore", false);
 Option<bool, false> Sh4Sq64Prefetch("Sh4Sq64Prefetch", false);
 Option<bool, false> Sh4BranchState("Sh4BranchState", true);
 Option<int, false> Sh4AuditJit("Sh4AuditJit", 0);
-Option<bool, false> Sh4FastVector("Sh4FastVector", false);
+Option<bool, false> Sh4FastVector("Sh4FastVector", true);	// used only for Dead or Alive 2 (RDC-0140), see rec_arm64.cpp useFastVector()
 Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
 Option<bool, false> Sh4TwoEntryDispatch("Sh4TwoEntryDispatch", false);
 Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
