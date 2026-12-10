@@ -74,6 +74,7 @@ Option<bool> FloatVMUs("");
 Option<bool> Rotate90("");
 Option<bool> PerStripSorting("");
 Option<bool> TranslucentRegroup(CORE_OPTION_NAME "_translucent_regroup", false);
+Option<bool> DrawPrefetch(CORE_OPTION_NAME "_draw_prefetch", false);
 // Standalone A35 option (Renderer_if.cpp): kept at upstream behaviour in the core
 Option<bool> NewSwapIntervalDetector("", false);
 Option<bool> DelayFrameSwapping(CORE_OPTION_NAME "_delay_frame_swapping");

@@ -697,6 +697,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled",
    },
    {
+      CORE_OPTION_NAME "_draw_prefetch",
+      "Prefetch Draw Data",
+      NULL,
+      "While one polygon is drawn, loads the next polygons and their texture details into the CPU cache ahead of time. Saves CPU time on the render thread when there are many draws. Works with OpenGL and Vulkan, not with Per-Pixel sorting.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
       CORE_OPTION_NAME "_widescreen_cheats",
       "Widescreen Cheats (Restart Required)",
       NULL,

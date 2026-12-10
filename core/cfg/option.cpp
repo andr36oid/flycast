@@ -122,6 +122,7 @@ Option<bool> FloatVMUs("rend.FloatVMUs");
 Option<bool> Rotate90("rend.Rotate90");
 Option<bool> PerStripSorting("rend.PerStripSorting");
 Option<bool> TranslucentRegroup("rend.TranslucentRegroup", false);
+Option<bool> DrawPrefetch("rend.DrawPrefetch", false);
 // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
 // wait at the next StartRender instead. Screen renders only.
 OptionString DeferRenderDoneWait("pvr.DeferRenderDoneWait", "-1");

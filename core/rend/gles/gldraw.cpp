@@ -293,8 +293,23 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 	glcache.StencilFunc(GL_ALWAYS,0,0);
 	glcache.StencilOp(GL_KEEP,GL_KEEP,GL_REPLACE);
 
+	const bool prefetch = config::DrawPrefetch;
 	for (; count > 0; count--, params++)
 	{
+		if (prefetch)
+		{
+			// The polygon after next, and what the next one's state reads of its texture, fetched
+			// while this one is set up and drawn (Deadcast's Vulkan draw loop, here for OpenGL)
+			__builtin_prefetch(params + 2);
+			__builtin_prefetch((const char *)(params + 3) - 1);
+			if (count > 1 && params[1].texture != nullptr)
+			{
+				const TextureCacheData *next = (const TextureCacheData *)params[1].texture;
+				__builtin_prefetch(&next->texID);
+				__builtin_prefetch(&next->gpuPalette);
+				__builtin_prefetch(&next->tcw);
+			}
+		}
 		if (params->count < 3)
 			continue;
 		if ((Type == ListType_Opaque || (Type == ListType_Translucent && !SortingEnabled))
