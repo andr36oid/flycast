@@ -977,6 +977,9 @@ private:
 		u32 addr;
 		if (!rdv_writeMemImmediate(op.rs1._imm, op.size, ptr, isram, addr, block))
 			return false;
+		// config::KeepCodeProtected: RAM stores take the fast path, whose fault on code can be rewritten
+		if (isram && bm_KeepCodeProtected())
+			return false;
 		if (isram)
 		{
 			// Immediate pointer to RAM: super-duper fast access
@@ -1385,6 +1388,12 @@ public:
 		}
 		virtmem::jit_set_exec(retAddr, 16, true);
 		return rc;
+	}
+
+	// config::KeepCodeProtected: rewriteMemAccess only takes the fast memory handlers' faults
+	bool rewriteCodeStore(host_context_t &context, void *faultAddress) override
+	{
+		return rewrite(context, faultAddress);
 	}
 
 	void handleException(host_context_t &context) override
