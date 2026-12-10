@@ -73,6 +73,8 @@ Option<bool> Fog(CORE_OPTION_NAME "_fog", true);
 Option<bool> FloatVMUs("");
 Option<bool> Rotate90("");
 Option<bool> PerStripSorting("");
+// Standalone A35 option (Renderer_if.cpp): kept at upstream behaviour in the core
+Option<bool> NewSwapIntervalDetector("", false);
 Option<bool> DelayFrameSwapping(CORE_OPTION_NAME "_delay_frame_swapping");
 Option<bool> WidescreenGameHacks(CORE_OPTION_NAME "_widescreen_cheats");
 std::array<Option<int>, 4> CrosshairColor {
