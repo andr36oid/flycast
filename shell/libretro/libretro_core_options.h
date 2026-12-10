@@ -725,6 +725,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled",
    },
    {
+      CORE_OPTION_NAME "_wait_loop_skip",
+      "Skip Wait Loops",
+      NULL,
+      "When a game only waits for the next frame in a loop, the emulator lets that time pass without running the loop. Known loops: the vblank and callback waits of Sega's Katana library (Dead or Alive 2, Sonic Adventure 1 and 2, Crazy Taxi, Power Stone, Tennis 2K2 and others) and NBA 2K2's frame wait, skipped exactly as long as they would run. Also short polls: other short loops that only read memory count as 8 times longer, so they run fewer times. Applies to code translated from then on - restart the game for a clean switch.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "known", "Known loops" },
+         { "known_polls", "Known loops and short polls" },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
       CORE_OPTION_NAME "_widescreen_cheats",
       "Widescreen Cheats (Restart Required)",
       NULL,

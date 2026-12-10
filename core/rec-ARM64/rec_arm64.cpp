@@ -48,9 +48,8 @@ using namespace vixl::aarch64;
 #include "oslib/virtmem.h"
 #include "emulator.h"
 #include "stdclass.h"
-#ifdef FLYCAST_A35_FIGHT_JIT
 #include "cfg/option.h"
-#endif
+#include "hw/sh4/dyna/waitloops.h"
 
 struct DynaRBI : RuntimeBlockInfo
 {
@@ -1583,6 +1582,14 @@ public:
 		Sub(cycles, cycles, block->guest_cycles);
 		if (!usesCycleRegister())
 			StoreCycleCounter(w1);
+		// config::WaitLoopSkip: a known wait loop goes by without running while nothing changes
+		// (waitloops.cpp). The hook moves the cycle counter in memory, so not with the cycle register.
+		if (config::WaitLoopSkip != 0 && !usesCycleRegister())
+			if (waitloops::Hook hook = waitloops::hookFor(block))
+			{
+				Mov(w0, block->vaddr);
+				GenCallRuntime(hook);
+			}
 #ifdef FLYCAST_A35
 		// Issue the block's first guest register loads back to back so the
 		// in-order pipeline overlaps their latency.

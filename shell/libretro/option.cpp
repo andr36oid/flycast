@@ -25,6 +25,7 @@ namespace config {
 
 Option<bool> DynarecEnabled("", true);
 Option<bool> KeepCodeProtected(CORE_OPTION_NAME "_keep_code_protected", false);
+Option<int> WaitLoopSkip(CORE_OPTION_NAME "_wait_loop_skip", 0);
 IntOption Sh4Clock(CORE_OPTION_NAME "_sh4clock", 200);
 
 // General

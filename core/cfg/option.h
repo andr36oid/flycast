@@ -353,6 +353,9 @@ extern Option<bool> DynarecEnabled;
 // Pages of translated code stay protected after a write, only changed blocks are dropped
 // (blockmanager.cpp, from Deadcast). Applied at the next code cache reset.
 extern Option<bool> KeepCodeProtected;
+// 0 off, 1 known wait loops skipped (waitloops.cpp, from Deadcast), 2 also short poll loops charged
+// more cycles a pass (decoder.cpp). Applied to code compiled from then on.
+extern Option<int> WaitLoopSkip;
 #ifndef LIBRETRO
 extern Option<int> Sh4Clock;
 extern Option<int, false> Sh4IdleSkip;

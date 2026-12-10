@@ -980,7 +980,6 @@ void dec_updateBlockCycles(RuntimeBlockInfo *block, u16 op)
 	block->guest_cycles += cycleCounter.countCycles(op);
 }
 
-#ifndef LIBRETRO
 // Short block that branches back to itself, reads memory, compares and stores
 // nothing: the game is polling a flag or register until an interrupt or
 // hardware event changes it. Charge more cycles per pass so the scheduler
@@ -1017,7 +1016,6 @@ static bool isIdleLoop(const RuntimeBlockInfo *b, bool& onlyRamReads)
 	}
 	return hasRead;
 }
-#endif
 
 bool dec_DecodeBlock(RuntimeBlockInfo* rbi,u32 max_cycles)
 {
@@ -1148,15 +1146,21 @@ _end:
 	verify(blk->oplist.size() <= BLOCK_MAX_SH_OPS_HARD);
 	
 #ifndef LIBRETRO
+	int idleSkip = config::Sh4IdleSkip;
+#else
+	int idleSkip = 0;
+#endif
+	// config::WaitLoopSkip 2: short poll loops too
+	if (config::WaitLoopSkip == 2)
+		idleSkip = 2;
 	bool onlyRamReads;
-	if (config::Sh4IdleSkip != 0 && !mmu_enabled() && isIdleLoop(blk, onlyRamReads))
+	if (idleSkip != 0 && !mmu_enabled() && isIdleLoop(blk, onlyRamReads))
 	{
 		NOTICE_LOG(DYNAREC, "SH4 poll loop at %08x, %d ops, constant RAM reads %d", blk->vaddr,
 				blk->guest_opcodes, (int)onlyRamReads);
-		if (config::Sh4IdleSkip == 2 && onlyRamReads)
+		if (idleSkip == 2 && onlyRamReads)
 			blk->guest_cycles *= 8;
 	}
-#endif
 	blk->guest_cycles = std::round(blk->guest_cycles * 200.f / std::max(1.f, (float)config::Sh4Clock));
 
 	//make sure we don't use wayy-too-few cycles
