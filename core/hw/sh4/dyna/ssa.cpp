@@ -496,8 +496,11 @@ void SSAOptimizer::ConstPropPass()
 					void *ptr;
 					bool isRam;
 					u32 paddr;
-					if (rdv_readMemImmediate(op.rs1._imm, op.size, ptr, isRam, paddr, block) && isRam)
+					if (rdv_readMemImmediate(op.rs1._imm, op.size, ptr, isRam, paddr, block) && isRam
+							&& !bm_IsDataWord(paddr))
 					{
+						// config::KeepCodeProtected: a write there must throw this block away too
+						block->constReads.emplace_back(paddr & RAM_MASK, (u32)op.size);
 						u32 v;
 						switch (op.size)
 						{
@@ -980,6 +983,8 @@ bool SSAOptimizer::skipSingleBranchTarget(u32& addr, bool updateCycles)
 		if (disp == 0)
 			// infiniloop
 			break;
+		// config::KeepCodeProtected: the block now depends on this branch and its delay slot
+		block->constReads.emplace_back(addr & RAM_MASK, 4);
 		addr += disp;
 		if (updateCycles)
 		{

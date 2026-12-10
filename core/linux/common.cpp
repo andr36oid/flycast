@@ -46,6 +46,20 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 	if (memwatch::writeAccess(si->si_addr))
 		return;
 	// code protection in RAM
+#if FEAT_SHREC == DYNAREC_JIT
+	// config::KeepCodeProtected: a store of translated code next to code goes to its slow path for good,
+	// which writes past the protection (bm_CodeWrite)
+	if (bm_StoreToSlowPath(si->si_addr))
+	{
+		host_context_t ctx;
+		context_from_segfault(&ctx, segfault_ctx);
+		if (sh4Dynarec->rewriteCodeStore(ctx, si->si_addr))
+		{
+			context_to_segfault(&ctx, segfault_ctx);
+			return;
+		}
+	}
+#endif
 	if (bm_RamWriteAccess(si->si_addr))
 		return;
 	// texture protection in VRAM

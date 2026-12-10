@@ -3254,6 +3254,9 @@ private:
 		u32 addr;
 		if (!rdv_writeMemImmediate(op.rs1._imm, op.size, ptr, isram, addr, block))
 			return false;
+		// config::KeepCodeProtected: RAM stores take the fast path, whose fault on code can be rewritten
+		if (isram && bm_KeepCodeProtected())
+			return false;
 
 		if (isram)
 		{
@@ -3650,6 +3653,25 @@ public:
 	void handleException(host_context_t &context) override
 	{
 		context.pc = (uintptr_t)::handleException;
+	}
+
+	bool rewriteCodeStore(host_context_t &context, void *faultAddress) override
+	{
+		if (codeBuffer == nullptr)
+			return false;
+		const u32 *code_ptr = (const u32 *)CC_RX2RW(context.pc);
+		if ((const u8 *)code_ptr < (const u8 *)codeBuffer->getBase()
+				|| (const u8 *)code_ptr >= (const u8 *)codeBuffer->getBase() + codeBuffer->getSize())
+			return false;
+		// only the register-offset stores of the fast memory path (GenWriteMemoryFast), which rewrite() handles
+		const u32 masked = *code_ptr & 0xFFE0EC00;
+		bool fastStore = masked == 0x38206800 || masked == 0x78206800 || masked == 0xB8206800 || masked == 0xF8206800;
+#ifdef FLYCAST_A35_FIGHT_JIT
+		fastStore = fastStore || masked == 0xFC206800;
+#endif
+		if (!fastStore)
+			return false;
+		return rewrite(context, faultAddress);
 	}
 
 	bool rewrite(host_context_t &context, void *faultAddress) override

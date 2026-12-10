@@ -24,6 +24,7 @@ namespace config {
 // Dynarec
 
 Option<bool> DynarecEnabled("", true);
+Option<bool> KeepCodeProtected(CORE_OPTION_NAME "_keep_code_protected", false);
 IntOption Sh4Clock(CORE_OPTION_NAME "_sh4clock", 200);
 
 // General

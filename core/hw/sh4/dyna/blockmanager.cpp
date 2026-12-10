@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <set>
 #include <map>
+#include <memory>
+#include <unordered_set>
 #include "blockmanager.h"
 #include "ngen.h"
 
@@ -16,6 +18,7 @@
 #include "hw/sh4/sh4_sched.h"
 #include "hw/sh4/modules/mmu.h"
 #include "oslib/virtmem.h"
+#include "cfg/option.h"
 
 #if defined(__unix__) && defined(DYNA_OPROF)
 #include <opagent.h>
@@ -40,6 +43,29 @@ static bm_Map blkmap;
 // Stats
 u32 protected_blocks;
 u32 unprotected_blocks;
+
+// Keep code pages protected (config::KeepCodeProtected, from Deadcast). Upstream unprotects a page of
+// code for good on its first write, and every block compiled there afterwards checks its code each time
+// it runs. In this mode, without the MMU and with virtmem:
+// - A store of translated code that faults on a page of code is moved to its slow path for good
+//   (Sh4Dynarec::rewriteCodeStore); the slow path (addrspace::writet) writes past the protection
+//   through an unlocked mirror of RAM and throws away only the blocks whose bytes it changed
+//   (bm_CodeWrite). A store that changes nothing throws nothing away.
+// - Any other write (C++ code, DMA) throws the page's blocks away and unlocks it, without marking it
+//   unprotected: the next block compiled there locks it again. A page that does this more than
+//   FaultLimit times in a second goes back to upstream's way until the next cache reset.
+// - A page is unlocked when its last block goes.
+// - A word read into a constant that gets written is data from then on (dataWords).
+static bool keepProtected;
+u8 *bm_codeLocked;
+static u16 *pageFaults;
+static std::unordered_set<u32> dataWords;
+constexpr u16 FaultLimit = 100;
+
+bool bm_KeepCodeProtected()
+{
+	return keepProtected && !mmu_enabled() && addrspace::virtmemEnabled();
+}
 
 #define FPCA(x) ((DynarecCodeEntryPtr&)p_sh4rcb->fpcb[(x>>1)&FPCB_MASK])
 
@@ -265,6 +291,8 @@ void bm_DiscardBlock(RuntimeBlockInfo* block)
 void bm_Periodical_1s()
 {
 	bm_CleanupDeletedBlocks();
+	if (pageFaults != nullptr)
+		memset(pageFaults, 0, pageCount * sizeof(pageFaults[0]));
 }
 
 void bm_vmem_pagefill(void** ptr, u32 size_bytes)
@@ -275,12 +303,11 @@ void bm_vmem_pagefill(void** ptr, u32 size_bytes)
 	}
 }
 
-void bm_Reset()
+// every page of RAM unlocked
+static void unlockAllRam()
 {
-	bm_CleanupDeletedBlocks();
-	protected_blocks = 0;
-	unprotected_blocks = 0;
-
+	if (bm_codeLocked != nullptr)
+		memset(bm_codeLocked, 0, pageCount);
 #ifndef __SWITCH__
 	if (addrspace::virtmemEnabled())
 	{
@@ -306,9 +333,20 @@ void bm_Reset()
 	}
 }
 
+void bm_Reset()
+{
+	bm_CleanupDeletedBlocks();
+	protected_blocks = 0;
+	unprotected_blocks = 0;
+	unlockAllRam();
+}
+
 void bm_LockPage(u32 addr, u32 size)
 {
 	addr = addr & (RAM_MASK - PAGE_MASK);
+	if (bm_KeepCodeProtected())
+		for (u32 offset = 0; offset < size; offset += PAGE_SIZE)
+			bm_codeLocked[(addr + offset) / PAGE_SIZE] = 1;
 	if (addrspace::virtmemEnabled())
 		virtmem::region_lock(addrspace::ram_base + 0x0C000000 + addr, size);
 	else
@@ -318,6 +356,9 @@ void bm_LockPage(u32 addr, u32 size)
 void bm_UnlockPage(u32 addr, u32 size)
 {
 	addr = addr & (RAM_MASK - PAGE_MASK);
+	if (bm_codeLocked != nullptr)
+		for (u32 offset = 0; offset < size; offset += PAGE_SIZE)
+			bm_codeLocked[(addr + offset) / PAGE_SIZE] = 0;
 	if (addrspace::virtmemEnabled())
 		virtmem::region_unlock(addrspace::ram_base + 0x0C000000 + addr, size);
 	else
@@ -328,6 +369,8 @@ void bm_ResetCache()
 {
 	sh4Dynarec->reset();
 	addrspace::bm_reset();
+	const bool wasKeeping = keepProtected;
+	keepProtected = config::KeepCodeProtected;
 
 	for (const auto& it : blkmap)
 	{
@@ -350,6 +393,14 @@ void bm_ResetCache()
 		blocks_per_page[i].clear();
 
 	memset(unprotected_pages, 0, pageCount);
+	dataWords.clear();
+	if (pageFaults != nullptr)
+		memset(pageFaults, 0, pageCount * sizeof(pageFaults[0]));
+	if (wasKeeping || keepProtected)
+		// no block left, so no page of code: every page unlocked
+		unlockAllRam();
+	else if (bm_codeLocked != nullptr)
+		memset(bm_codeLocked, 0, pageCount);
 
 #ifdef DYNA_OPROF
 	if (oprofHandle)
@@ -384,6 +435,8 @@ void bm_Init()
 	pageCount = RAM_SIZE_MAX / PAGE_SIZE;
 	unprotected_pages = new bool[pageCount];
 	blocks_per_page = new std::set<RuntimeBlockInfo*>[pageCount];
+	bm_codeLocked = new u8[pageCount]();
+	pageFaults = new u16[pageCount]();
 
 #ifdef DYNA_OPROF
 	oprofHandle=op_open_agent();
@@ -404,6 +457,10 @@ void bm_Term()
 	bm_Reset();
 	delete[] unprotected_pages;
 	delete[] blocks_per_page;
+	delete[] bm_codeLocked;
+	bm_codeLocked = nullptr;
+	delete[] pageFaults;
+	pageFaults = nullptr;
 }
 
 void bm_WriteBlockMap(const std::string& file)
@@ -491,6 +548,9 @@ void RuntimeBlockInfo::Discard()
 		{
 			auto& block_list = blocks_per_page[(addr & RAM_MASK) / PAGE_SIZE];
 			block_list.erase(this);
+			// config::KeepCodeProtected: a page is locked while it holds a protected block, no longer
+			if (block_list.empty() && bm_IsCodeLocked(addr))
+				bm_UnlockPage(addr);
 		}
 	}
 }
@@ -530,7 +590,10 @@ void bm_RamWriteAccess(u32 addr)
 	if (unprotected_pages[addr / PAGE_SIZE])
 		return;
 
-	unprotected_pages[addr / PAGE_SIZE] = true;
+	// config::KeepCodeProtected: the next block compiled there locks the page again, unless the page
+	// keeps being written this way
+	if (!bm_KeepCodeProtected() || ++pageFaults[addr / PAGE_SIZE] > FaultLimit)
+		unprotected_pages[addr / PAGE_SIZE] = true;
 	bm_UnlockPage(addr);
 	std::set<RuntimeBlockInfo*>& block_list = blocks_per_page[addr / PAGE_SIZE];
 	if (!block_list.empty())
@@ -543,6 +606,45 @@ void bm_RamWriteAccess(u32 addr)
 			bm_DiscardBlock(block);
 		verify(block_list.empty());
 	}
+}
+
+bool bm_StoreToSlowPath(void *p)
+{
+	if (!bm_KeepCodeProtected())
+		return false;
+	const u32 offset = bm_getRamOffset(p);
+	return offset != (u32)-1 && bm_IsCodeLocked(offset) && !unprotected_pages[offset / PAGE_SIZE];
+}
+
+bool bm_IsDataWord(u32 offset)
+{
+	return !dataWords.empty() && dataWords.count((offset & RAM_MASK) & ~3u) != 0;
+}
+
+void bm_CodeWrite(u32 offset, u32 size, u64 data)
+{
+	offset &= RAM_MASK;
+	if (memcmp(&mem_b[offset], &data, size) == 0)
+		return;
+	// through the RAM's next mirror, which is never locked
+	memcpy(&mem_b[RAM_SIZE + offset], &data, size);
+	const auto touched = [&](u32 addr, u32 bytes) { return addr < offset + size && addr + bytes > offset; };
+	std::vector<RuntimeBlockInfo*> stale;
+	for (u32 page = offset / PAGE_SIZE; page <= (offset + size - 1) / PAGE_SIZE; page++)
+		for (RuntimeBlockInfo *block : blocks_per_page[page])
+		{
+			bool hit = touched(block->addr & RAM_MASK, block->sh4_code_size);
+			for (const auto& [addr, bytes] : block->constReads)
+				if (touched(addr, bytes))
+				{
+					dataWords.insert(addr & ~3u);
+					hit = true;
+				}
+			if (hit && std::find(stale.begin(), stale.end(), block) == stale.end())
+				stale.push_back(block);
+		}
+	for (RuntimeBlockInfo *block : stale)
+		bm_DiscardBlock(block);
 }
 
 u32 bm_getRamOffset(void *p)

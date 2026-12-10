@@ -26,6 +26,7 @@ namespace config {
 // Dynarec
 
 Option<bool> DynarecEnabled("Dynarec.Enabled", true);
+Option<bool> KeepCodeProtected("Dynarec.KeepCodeProtected", false);
 Option<int> Sh4Clock("Sh4Clock", 200);
 Option<int, false> Sh4IdleSkip("Sh4IdleSkip", 0);
 #ifdef FLYCAST_A35_FIGHT_JIT

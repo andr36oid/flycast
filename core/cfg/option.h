@@ -350,6 +350,9 @@ using OptionString = Option<std::string>;
 // Dynarec
 
 extern Option<bool> DynarecEnabled;
+// Pages of translated code stay protected after a write, only changed blocks are dropped
+// (blockmanager.cpp, from Deadcast). Applied at the next code cache reset.
+extern Option<bool> KeepCodeProtected;
 #ifndef LIBRETRO
 extern Option<int> Sh4Clock;
 extern Option<int, false> Sh4IdleSkip;

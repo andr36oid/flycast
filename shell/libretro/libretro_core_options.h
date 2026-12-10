@@ -711,6 +711,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled",
    },
    {
+      CORE_OPTION_NAME "_keep_code_protected",
+      "Precise Code Change Tracking (Restart Required)",
+      NULL,
+      "When a game writes into memory next to its own program code, only the translated code that really changed is thrown away, and the code around it keeps running at full speed. Normally the whole 4 KB page loses that speed for good. Helps games that keep data next to code. Experimental - if a game crashes or acts oddly, turn this off. Also applies after loading a save state.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
       CORE_OPTION_NAME "_widescreen_cheats",
       "Widescreen Cheats (Restart Required)",
       NULL,

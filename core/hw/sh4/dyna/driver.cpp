@@ -109,6 +109,7 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
 	code=0;
 	has_jcond=false;
 	self_loop = false;
+	constReads.clear();
 	BranchBlock = NullAddress;
 	NextBlock = NullAddress;
 	BlockType = BET_SCL_Intr;

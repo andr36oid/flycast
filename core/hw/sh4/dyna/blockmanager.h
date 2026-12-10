@@ -48,6 +48,9 @@ struct RuntimeBlockInfo
 	bool read_only;
 	// The conditional branch that ends the block targets the block's own start
 	bool self_loop;
+	// RAM read at compile time outside the block's own code (folded constants, skipped branches):
+	// offset and size. With config::KeepCodeProtected a write there throws the block away too.
+	std::vector<std::pair<u32, u32>> constReads;
 
 	std::vector<shil_opcode> oplist;
 	//predecessors references
@@ -100,6 +103,20 @@ static inline bool bm_IsRamPageProtected(u32 addr)
 
 bool bm_RamWriteAccess(void *p);
 void bm_RamWriteAccess(u32 addr);
+// config::KeepCodeProtected (from Deadcast): pages of code stay protected after a write, and only the
+// blocks whose code (or folded constants) changed are thrown away. Latched at each cache reset.
+bool bm_KeepCodeProtected();
+// whether a store faulting at p on protected code should be moved to its slow path for good
+bool bm_StoreToSlowPath(void *p);
+// a store past the protection of a page of code (addrspace::writet): written through an unlocked
+// mirror, the blocks whose bytes it changes are thrown away
+void bm_CodeWrite(u32 offset, u32 size, u64 data);
+// a RAM word written as data next to code: never folded into a constant again
+bool bm_IsDataWord(u32 offset);
+extern u8 *bm_codeLocked;
+static inline bool bm_IsCodeLocked(u32 offset) {
+	return bm_codeLocked != nullptr && bm_codeLocked[(offset & RAM_MASK) / PAGE_SIZE] != 0;
+}
 void bm_LockPage(u32 addr, u32 size = PAGE_SIZE);
 void bm_UnlockPage(u32 addr, u32 size = PAGE_SIZE);
 u32 bm_getRamOffset(void *p);
@@ -110,6 +127,11 @@ inline static bool bm_RamWriteAccess(void *p) {
 	return false;
 }
 inline static void bm_RamWriteAccess(u32 addr) {}
+inline static bool bm_KeepCodeProtected() { return false; }
+inline static bool bm_StoreToSlowPath(void *p) { return false; }
+inline static void bm_CodeWrite(u32 offset, u32 size, u64 data) {}
+inline static bool bm_IsDataWord(u32 offset) { return false; }
+static inline bool bm_IsCodeLocked(u32 offset) { return false; }
 inline static void bm_LockPage(u32 addr, u32 size = PAGE_SIZE) {}
 inline static void bm_UnlockPage(u32 addr, u32 size = PAGE_SIZE) {}
 inline static u32 bm_getRamOffset(void *p) {
