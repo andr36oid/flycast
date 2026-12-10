@@ -683,6 +683,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled",
    },
    {
+      CORE_OPTION_NAME "_translucent_regroup",
+      "Group Translucent Draws",
+      NULL,
+      "Draws see-through polygons that do not overlap on screen together, so the GPU gets fewer draw calls. The picture stays the same. Works with OpenGL and Vulkan, not with Per-Pixel sorting or Native Depth Interpolation. Helps games that sort their own see-through polygons or with Per-Strip sorting.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
       CORE_OPTION_NAME "_widescreen_cheats",
       "Widescreen Cheats (Restart Required)",
       NULL,

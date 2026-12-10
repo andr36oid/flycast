@@ -486,6 +486,8 @@ extern Option<bool> Fog;
 extern Option<bool> FloatVMUs;
 extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
+// Translucent polygons apart on screen drawn together (ta_util.cpp regroupTranslucent, from Deadcast)
+extern Option<bool> TranslucentRegroup;
 #ifndef LIBRETRO
 extern OptionString DeferRenderDoneWait;
 bool deferRenderDoneWaitEnabled();
