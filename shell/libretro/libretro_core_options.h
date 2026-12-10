@@ -737,7 +737,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "known_polls", "Known loops and short polls" },
          { NULL, NULL },
       },
-      "disabled",
+      "known",
    },
    {
       CORE_OPTION_NAME "_widescreen_cheats",
