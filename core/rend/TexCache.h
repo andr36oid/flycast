@@ -42,6 +42,7 @@ struct vram_block
 
 bool VramLockedWriteOffset(size_t offset);
 bool VramLockedWrite(u8* address);
+void VramLockedWriteRange(u32 offset, u32 size);
 
 void UpscalexBRZ(int factor, u32* source, u32* dest, int width, int height, bool has_alpha);
 
@@ -149,6 +150,11 @@ public:
 
 	void ComputeHash();
 	bool Update();
+#ifdef HAVE_VULKAN
+	virtual u8 *BeginUpload(int width, int height, bool mipmapped) { return nullptr; }
+	u64 uploadQueued = ~u64(0);
+	void waitForUpload();
+#endif
 	virtual void UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded = false) = 0;
 	virtual bool Force32BitTexture(TextureType type) const { return false; }
 	void CheckCustomTexture();

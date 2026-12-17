@@ -19,6 +19,7 @@
 #include "ta_ctx.h"
 #include "pvr_mem.h"
 #include <algorithm>
+#include <type_traits>
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
@@ -28,39 +29,268 @@
 static bool is_vertex_inf(const Vertex& vtx)
 {
 	// manic panic ghosts needs 1.0e25f for x and y
-	return std::isnan(vtx.x) || fabsf(vtx.x) > 1e25f
-			|| std::isnan(vtx.y) || fabsf(vtx.y) > 1e25f
-			|| std::isnan(vtx.z) || vtx.z > 3.4e37f;
+	// Ordered comparisons also reject NaNs. Z deliberately has no lower bound.
+	return !(fabsf(vtx.x) <= 1e25f && fabsf(vtx.y) <= 1e25f && vtx.z <= 3.4e37f);
 }
 
+// A triangle in a strip always ends with its newest vertex. Keep just
+// that index while sorting and recover the other two from strip parity.
 struct IndexTrig
 {
-	IndexTrig() = default;
-	IndexTrig(u32 pid, u32 v0, u32 v1, u32 v2) : pid(pid), z(0) {
-		vid[0] = v0;
-		vid[1] = v1;
-		vid[2] = v2;
-	}
-
-	u32 vid[3];
+	u32 last;
 	u32 pid;
 	f32 z;
 };
-
-static float minZ(const Vertex *v, const u32 *mod)
-{
-	return std::min(std::min(v[mod[0]].z, v[mod[1]].z), v[mod[2]].z);
-}
 
 static bool operator<(const IndexTrig& left, const IndexTrig& right)
 {
 	return left.z < right.z;
 }
 
+// Choose once per autosort pass. Keep each geometry rule confined
+// to the title that exercised it, including its other releases.
+enum class PanelSort { None, Upright, Glass, Cutout };
+
+static PanelSort panelSortForGame(const std::string& id)
+{
+	if (id == "BLOPON") // Block Pong-Pong
+		return PanelSort::Upright;
+	if (id == "SEGA TETRIS" || id == "HDR-0073") // Naomi, Dreamcast
+		return PanelSort::Glass;
+	if (id == "T17714D50") // Donald Duck
+		return PanelSort::Cutout;
+	return PanelSort::None;
+}
+
+// Use one representative depth for a panel with two vertical edges.
+// Its far edge can be flush with a wall, but the interior is in front.
+// The midpoint leaves room for effects over the panel. Put a matching
+// untextured shade at its front edge, over the side-wall tiles.
+static float uprightDepth(const PolyParam& p, const Vertex *v)
+{
+	if (p.count != 4 || p.isp.CullMode > 1 || !p.tsp.UseAlpha
+			|| (p.pcw.Texture && (p.tcw.PixelFmt != Pixel565 || !p.tcw.VQ_Comp)))
+		return 0;
+	auto vertical = [](const Vertex& a, const Vertex& b) { return a.x == b.x && a.z == b.z; };
+	if (v[0].z == v[3].z || v[0].x == v[3].x
+			|| !((vertical(v[0], v[1]) && vertical(v[2], v[3]))
+				|| (vertical(v[0], v[2]) && vertical(v[1], v[3]))))
+		return 0;
+	for (int i = 0; i < 4; ++i)
+		if (is_vertex_inf(v[i]) || !(v[i].z > 0))
+			return 0;
+	return p.pcw.Texture ? (v[0].z + v[3].z) * .5f : std::max(v[0].z, v[3].z);
+}
+
+// Keep the old minimum for arbitrary meshes. Use a central sample
+// for clamped, double-sided cutouts and large single-sided panes.
+// A narrow folded rim in front of a pane needs its leading edge.
+static float panelDepth(const PolyParam& p, const Vertex *v, PanelSort mode)
+{
+	if (p.tsp.SrcInstr != 4 || p.tsp.DstInstr != 5 || p.isp.ZWriteDis)
+		return 0;
+	if (mode == PanelSort::Upright)
+		return p.isp.DepthMode == 6 ? uprightDepth(p, v) : 0;
+	if (p.isp.DepthMode != 4 || !p.pcw.Texture || p.tcw.PixelFmt != Pixel4444
+			|| p.tcw.VQ_Comp || !p.tsp.ClampU || !p.tsp.ClampV)
+		return 0;
+
+	const bool cutout = mode == PanelSort::Cutout && p.count == 3 && p.isp.CullMode == 0
+			&& p.tsp.UseAlpha && p.pcw.Shadow;
+	const bool glass = mode == PanelSort::Glass && p.isp.CullMode >= 2 && !p.tcw.MipMapped && !p.tsp.UseAlpha;
+	const bool pane = glass && p.count == 4 && fabsf(v[1].x - v[0].x) >= 64
+			&& fabsf(v[2].y - v[0].y) >= 64;
+	const bool rim = glass && p.count == 6 && p.isp.CullMode == 3
+			&& fabsf(v[1].y - v[0].y) >= 64 && fabsf(v[4].x - v[0].x) <= 32;
+	if (!cutout && !pane && !rim)
+		return 0;
+	float key = 0;
+	for (u32 i = 0; i < p.count; ++i)
+	{
+		if (is_vertex_inf(v[i]) || !(v[i].z > 0))
+			return 0;
+		key = rim ? std::max(key, v[i].z) : key + v[i].z;
+	}
+	return rim ? key : key / p.count;
+}
+
 static float getProjectedZ(const Vertex *v, const float *mat)
 {
 	// -1 / z
 	return -1 / (mat[2] * v->x + mat[1 * 4 + 2] * v->y + mat[2 * 4 + 2] * v->z + mat[3 * 4 + 2]);
+}
+
+static bool isCrazyTaxi2(const std::string& id)
+{
+	return id == "HDR-0159" || id == "MK-51136" || id == "MK-5113650"
+			|| id == "6108041"; // Japanese trial
+}
+
+// Transparent, single-sided walls (e.g. the parallel rails in Crazy
+// Taxi 2). The far endpoints may be almost level, even though the
+// front wall is much nearer along every ray through the back wall.
+static bool wallCandidate(const PolyParam& p)
+{
+	return (p.count == 4 || p.count == 6) && p.isp.DepthMode == 4 && p.isp.CullMode >= 2
+			&& p.pcw.Texture && p.tcw.PixelFmt == Pixel1555 && p.tcw.VQ_Comp
+			&& p.tcw.MipMapped && p.tsp.SrcInstr == 4 && p.tsp.DstInstr == 5;
+}
+
+static float projectedArea(const Vertex *v)
+{
+	return (v[1].x - v->x) * (v[2].y - v->y) - (v[1].y - v->y) * (v[2].x - v->x);
+}
+
+// Move a face towards the end of its texture run only if the other
+// face lies behind its plane. Test at every vertex since 1/w is affine
+// on screen. Stop at a crossing or a tie. Never use a partial order
+// as the comparator to stable_sort.
+template<class T>
+static void orderWalls(T *items, int count, const rend_context& ctx, const PolyParam *base)
+{
+	auto poly = [base](const T& item) -> const PolyParam& {
+		if constexpr (std::is_same_v<T, PolyParam>)
+			return item;
+		else
+			return base[item.pid];
+	};
+	for (int i = count - 2; i >= 0; --i)
+	{
+		const PolyParam& a = poly(items[i]);
+		if (!wallCandidate(a) || a.isNaomi2() || a.tcw.full != poly(items[i + 1]).tcw.full)
+			continue;
+		const Vertex *v = &ctx.verts[a.first];
+		float lo = v->z, hi = v->z;
+		for (u32 k = 1; k < a.count; k++)
+		{
+			lo = std::min(lo, v[k].z);
+			hi = std::max(hi, v[k].z);
+		}
+		if (!(lo > 0 && hi > lo * 2))
+			continue;
+
+		// Near clipping can leave a sliver followed by a much larger
+		// triangle. Prefer the better-conditioned of the two.
+		const float area = projectedArea(v);
+		if ((a.isp.CullMode == 2) != (area > 0))
+			continue;
+		const Vertex *t = fabsf(area) >= fabsf(projectedArea(v + 1)) ? v : v + 1;
+		const float det = projectedArea(t);
+		if (!(fabsf(det) >= 64))
+			continue;
+		const float z1 = t[1].z - t->z, z2 = t[2].z - t->z;
+		const float dx = (z1 * (t[2].y - t->y) - z2 * (t[1].y - t->y)) / det;
+		const float dy = (z2 * (t[1].x - t->x) - z1 * (t[2].x - t->x)) / det;
+		auto delta = [&](const Vertex& w) {
+			return t->z + (w.x - t->x) * dx + (w.y - t->y) * dy - w.z;
+		};
+		const float eps = hi * 1e-5f;
+		bool planar = true;
+		for (u32 k = 0; k < a.count; k++)
+			planar &= fabsf(delta(v[k])) < eps;
+		if (!planar)
+			continue;
+
+		int target = i;
+		// Bound work even for a long batch of identical materials.
+		for (int j = i + 1; j < count && j <= i + 16; ++j)
+		{
+			const PolyParam& b = poly(items[j]);
+			if (a.tcw.full != b.tcw.full || !wallCandidate(b))
+				break;
+			if (a.first == b.first)
+				continue;
+			const Vertex *w = &ctx.verts[b.first];
+			bool front = false, behind = false;
+			for (u32 k = 0; k < b.count; k++)
+			{
+				const float d = delta(w[k]);
+				front |= d > eps;
+				behind |= !(d >= -eps);
+			}
+			if (behind)
+				break;
+			if (!front)
+			{
+				// Games also submit the reverse of the same quad.
+				if ((b.isp.CullMode == 2) != (projectedArea(w) > 0))
+					continue;
+				break;
+			}
+			target = j;
+		}
+		if (target != i)
+			std::rotate(items + i, items + i + 1, items + target + 1);
+	}
+}
+
+// Neo Geo Battle Coliseum builds the backdrop out of parallel, tilted
+// layers. The minimum 1/w of each piece samples a different screen
+// position, enough to draw the sky over the folding screen. Compare
+// their minimum depths over the same viewport instead. Parallel layers
+// have their minimum at the same corner. Don't change vertex depths.
+static float ngbcBackdropDepth(const PolyParam& pp, const Vertex *v, bool sprites)
+{
+	if (pp.count != 4 || !pp.pcw.Texture || !((pp.tcw.PixelFmt == PixelPal8 && pp.tsp.TexU == 6 && pp.tsp.TexV == 6)
+			|| (sprites && pp.tcw.PixelFmt == PixelPal4 && pp.tsp.TexU == 0 && pp.tsp.TexV == 4)))
+		return 0;
+	for (int i = 0; i < 4; ++i)
+		if (is_vertex_inf(v[i]))
+			return 0;
+
+	const float dx1 = v[1].x - v[0].x, dy1 = v[1].y - v[0].y;
+	const float dx2 = v[2].x - v[0].x, dy2 = v[2].y - v[0].y;
+	const float det = dx1 * dy2 - dx2 * dy1;
+	if (fabsf(det) < 1.f)
+		return 0;
+	const float dz1 = v[1].z - v[0].z, dz2 = v[2].z - v[0].z;
+	const float a = (dz1 * dy2 - dz2 * dy1) / det;
+	const float b = (dx1 * dz2 - dx2 * dz1) / det;
+	const float z = v[0].z - a * v[0].x - b * v[0].y;
+	if (!(z > 0 && fabsf(a * v[3].x + b * v[3].y + z - v[3].z) <= z * 1e-6f))
+		return 0;
+	return z + std::min(a * 640.f, 0.f) + std::min(b * 480.f, 0.f);
+}
+
+// Contact shadows overlap their own sprites at the feet. Only use
+// common-plane keys when distinct sprite layers actually compete
+// over a vertical span of at least one tile.
+static bool overlappingSprites(const PolyParam *pp, int count, const rend_context& ctx)
+{
+	struct Layer { float left, right, top, bottom, minDepth, key; };
+	static std::vector<Layer> layers;
+	layers.clear();
+	for (int i = 0; i < count; ++i, ++pp)
+	{
+		if (pp->count != 4 || !pp->pcw.Texture || pp->tcw.PixelFmt != PixelPal4
+				|| pp->tsp.TexU != 0 || pp->tsp.TexV != 4)
+			continue;
+		const Vertex *v = &ctx.verts[pp->first];
+		const float key = ngbcBackdropDepth(*pp, v, true);
+		if (!(key > 0))
+			continue;
+		Layer p = {640, 0, 480, 0, v->z, key};
+		for (int j = 0; j < 4; ++j)
+		{
+			p.left = std::min(p.left, v[j].x);
+			p.right = std::max(p.right, v[j].x);
+			p.top = std::min(p.top, v[j].y);
+			p.bottom = std::max(p.bottom, v[j].y);
+			p.minDepth = std::min(p.minDepth, v[j].z);
+		}
+		if (p.bottom - p.top < 32 || p.left >= p.right)
+			continue;
+		for (const Layer& q : layers)
+			if (p.left < q.right && q.left < p.right
+					&& std::min(p.bottom, q.bottom) - std::max(p.top, q.top) >= 32
+					&& fabsf(p.key - q.key) > p.key * 1e-5f
+					&& ((q.minDepth <= p.minDepth) != (q.key <= p.key)))
+				return true;
+		if (layers.size() == 128)
+			return false;
+		layers.push_back(p);
+	}
+	return false;
 }
 
 void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass)
@@ -71,105 +301,108 @@ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previo
 		return;
 
 	const PolyParam * const pp_base = &ctx.global_param_tr[first];
-	const PolyParam * const pp_end = pp_base + count;
-
-	//make lists of all triangles, with their pid and vid
 	static std::vector<IndexTrig> triangleList;
-
-	int vtx_count = ctx.verts.size() - pp_base->first;
-	triangleList.reserve(vtx_count);
 	triangleList.clear();
+	triangleList.reserve(ctx.verts.size() - pp_base->first);
 
-	for (const PolyParam *pp = pp_base; pp != pp_end; pp++)
+	const PanelSort panels = panelSortForGame(settings.content.gameId);
+	const bool ngbc = settings.content.gameId == "NEOGEO_BATTLE_COLISEUM";
+	const bool sprites = ngbc && overlappingSprites(pp_base, count, ctx);
+	for (int pid = 0; pid < count; ++pid)
 	{
-		if (pp->count < 3)
+		const PolyParam& pp = pp_base[pid];
+		if (pp.count < 3)
 			continue;
 
-		const Vertex *v0 = &ctx.verts[pp->first];
-		const Vertex *v1 = &ctx.verts[pp->first + 1];
-		float z0 = 0, z1 = 0;
-
-		if (pp->isNaomi2())
+		const Vertex *v = &ctx.verts[pp.first];
+		if (pp.isNaomi2())
 		{
-			z0 = getProjectedZ(v0, ctx.matrices[pp->mvMatrix].mat);
-			z1 = getProjectedZ(v1, ctx.matrices[pp->mvMatrix].mat);
-		}
-		else
-		{
-			if (is_vertex_inf(*v0))
-				v0 = nullptr;
-			if (is_vertex_inf(*v1))
-				v1 = nullptr;
-		}
-		for (u32 i = 2; i < pp->count; i++)
-		{
-			const Vertex *v2 = &ctx.verts[pp->first + i];
-			if (!pp->isNaomi2() && is_vertex_inf(*v2))
-				v2 = nullptr;
-			if (v0 != nullptr && v1 != nullptr && v2 != nullptr)
+			const float *mat = ctx.matrices[pp.mvMatrix].mat;
+			float z0 = getProjectedZ(v, mat);
+			float z1 = getProjectedZ(v + 1, mat);
+			for (u32 i = 2; i < pp.count; ++i)
 			{
-				triangleList.emplace_back((u32)(pp - pp_base),
-						(u32)(v0 - &ctx.verts[0]), (u32)(v1 - &ctx.verts[0]), (u32)(v2 - &ctx.verts[0]));
-				if (pp->isNaomi2())
-				{
-					float z2 = getProjectedZ(v2, ctx.matrices[pp->mvMatrix].mat);
-					triangleList.back().z = std::min(z0, std::min(z1, z2));
-					z0 = z1;
-					z1 = z2;
-				}
-				else
-				{
-					triangleList.back().z = minZ(&ctx.verts[0], triangleList.back().vid);
-				}
+				const float z2 = getProjectedZ(v + i, mat);
+				triangleList.push_back({pp.first + i, (u32)pid, std::min(z0, std::min(z1, z2))});
+				z0 = z1;
+				z1 = z2;
 			}
-			if (i & 1)
-				v1 = v2;
-			else
-				v0 = v2;
+			continue;
+		}
+
+		if (ngbc)
+		{
+			const float key = ngbcBackdropDepth(pp, v, sprites);
+			if (key > 0)
+			{
+				triangleList.push_back({pp.first + 2, (u32)pid, key});
+				triangleList.push_back({pp.first + 3, (u32)pid, key});
+				continue;
+			}
+		}
+
+		if (panels != PanelSort::None && pp.count <= 6)
+		{
+			const float key = panelDepth(pp, v, panels);
+			if (key > 0)
+			{
+				for (u32 i = 2; i < pp.count; ++i)
+					triangleList.push_back({pp.first + i, (u32)pid, key});
+				continue;
+			}
+		}
+
+		// After a rejected vertex, wait for three consecutive valid ones.
+		// Winding still follows the original strip, including skipped vertices.
+		u32 valid = 0;
+		for (u32 i = 0; i < pp.count; ++i)
+		{
+			if (is_vertex_inf(v[i]))
+			{
+				valid = 0;
+				continue;
+			}
+			if (++valid < 3)
+				continue;
+			const u32 odd = i & 1;
+			const float z = std::min(v[i - 2 + odd].z, v[i - 1 - odd].z);
+			triangleList.push_back({pp.first + i, (u32)pid, std::min(z, v[i].z)});
 		}
 	}
 
-	//sort them
 	std::stable_sort(triangleList.begin(), triangleList.end());
+	if (isCrazyTaxi2(settings.content.gameId))
+		orderWalls(triangleList.data(), triangleList.size(), ctx, pp_base);
 
-	//Merge pids/draw cmds if two different pids are actually equal
-	for (size_t k = 1; k < triangleList.size(); k++)
-		if (triangleList[k].pid != triangleList[k - 1].pid)
-		{
-			const PolyParam& curPoly = pp_base[triangleList[k].pid];
-			const PolyParam& prevPoly = pp_base[triangleList[k - 1].pid];
-			if (curPoly.equivalentIgnoreCullingDirection(prevPoly)
-					&& (curPoly.isp.CullMode < 2 || curPoly.isp.CullMode == prevPoly.isp.CullMode))
-				triangleList[k].pid = triangleList[k - 1].pid;
-		}
-
-	//re-assemble them into drawing commands
-
+	// Emit indices and merge with the previous draw's representative in one
+	// pass. Always recover winding using the original polygon before merging.
 	int idx = -1;
-	int idxSize = ctx.idx.size();
-
-	for (size_t i = 0; i < triangleList.size(); i++)
+	const size_t idxSize = ctx.idx.size();
+	ctx.idx.resize(idxSize + triangleList.size() * 3);
+	for (size_t i = 0; i < triangleList.size(); ++i)
 	{
-		int pid = triangleList[i].pid;
-		u32* midx = triangleList[i].vid;
+		const IndexTrig& tri = triangleList[i];
+		const PolyParam& poly = pp_base[tri.pid];
+		const u32 odd = (tri.last - poly.first) & 1;
+		const size_t pos = idxSize + i * 3;
+		ctx.idx[pos] = tri.last - 2 + odd;
+		ctx.idx[pos + 1] = tri.last - 1 - odd;
+		ctx.idx[pos + 2] = tri.last;
 
-		ctx.idx.emplace_back(midx[0]);
-		ctx.idx.emplace_back(midx[1]);
-		ctx.idx.emplace_back(midx[2]);
-
-		if (idx != pid)
+		if (idx == (int)tri.pid)
+			continue;
+		if (idx != -1)
 		{
-			SortedTriangle cur = { (u32)(&pp_base[pid] - &ctx.global_param_tr[0]), (u32)(idxSize + i * 3), 0 };
+			const PolyParam& prev = pp_base[idx];
+			if (poly.equivalentIgnoreCullingDirection(prev)
+					&& (poly.isp.CullMode < 2 || poly.isp.CullMode == prev.isp.CullMode))
+				continue;
 
-			if (idx != -1)
-			{
-				SortedTriangle& last = ctx.sortedTriangles.back();
-				last.count = cur.first - last.first;
-			}
-
-			ctx.sortedTriangles.push_back(cur);
-			idx = pid;
+			SortedTriangle& last = ctx.sortedTriangles.back();
+			last.count = pos - last.first;
 		}
+		ctx.sortedTriangles.push_back({first + tri.pid, (u32)pos, 0});
+		idx = tri.pid;
 	}
 
 	if (!triangleList.empty())
@@ -185,7 +418,7 @@ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previo
 	pass.sorted_tr_count = ctx.sortedTriangles.size();
 
 #if PRINT_SORT_STATS
-	printf("Reassembled into %d from %d\n", (int)ctx.sortedTriangles.size(), pp_end - pp_base);
+	printf("Reassembled into %d from %d\n", (int)ctx.sortedTriangles.size(), count);
 #endif
 }
 
@@ -199,6 +432,9 @@ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_cont
 	if (end - first <= 1)
 		return;
 
+	const PanelSort panels = panelSortForGame(settings.content.gameId);
+	const bool ngbc = settings.content.gameId == "NEOGEO_BATTLE_COLISEUM";
+	const bool sprites = ngbc && overlappingSprites(&polys[first], end - first, ctx);
 	PolyParam * const pp_end = polys.data() + end;
 
 	for (PolyParam *pp = &polys[first]; pp != pp_end; pp++)
@@ -242,6 +478,24 @@ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_cont
 			}
 			else
 			{
+				if (ngbc)
+				{
+					const float key = ngbcBackdropDepth(*pp, vtx, sprites);
+					if (key > 0)
+					{
+						pp->zvZ = key;
+						continue;
+					}
+				}
+				if (panels != PanelSort::None && pp->count <= 6)
+				{
+					const float key = panelDepth(*pp, vtx, panels);
+					if (key > 0)
+					{
+						pp->zvZ = key;
+						continue;
+					}
+				}
 				u32 zv = 0xFFFFFFFF;
 				while (vtx != vtx_end)
 				{
@@ -255,6 +509,8 @@ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_cont
 	}
 
 	std::stable_sort(&polys[first], pp_end);
+	if (isCrazyTaxi2(settings.content.gameId))
+		orderWalls(&polys[first], end - first, ctx, nullptr);
 }
 
 void getRegionTileAddrAndSize(u32& address, u32& size)
@@ -506,79 +762,71 @@ const u8 *regroupTranslucent(std::vector<PolyParam>& polys, int first, int end, 
 //
 void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx, const u8 *joins)
 {
-	if (first >= (int)polys.size())
+	if (first >= end)
 		return;
+	PolyParam *const begin = polys.data() + first;
+	const PolyParam *const end_poly = polys.data() + end;
+
+	// Each input contributes at most two indices: a vertex and its possible
+	// parity duplicate, or a skipped vertex paying for an internal restart.
+	// Allow one more restart per strip (even an empty one) for merging.
+	size_t limit = ctx.idx.size() + (end - first);
+	for (const PolyParam *p = begin; p != end_poly; ++p)
+		limit += size_t(p->count) * 2;
+	const size_t start = ctx.idx.size();
+	ctx.idx.resize(limit);
+	u32 *const base = ctx.idx.data();
+	u32 *out = base + start;
 	PolyParam *last_poly = nullptr;
-	const PolyParam *end_poly = polys.data() + end;
-	for (PolyParam *poly = &polys[first]; poly != end_poly; poly++)
+	for (PolyParam *poly = begin; poly != end_poly; ++poly)
 	{
-		int first_index;
-		bool dupe_next_vtx = false;
-		if (last_poly != nullptr
-				&& last_poly->count != 0
-				&& (joins != nullptr ? joins[poly - &polys[first]] != 0 : merge && poly->equivalentIgnoreCullingDirection(*last_poly)))
+		bool duplicate = false;
+		const u32 firstVertex = poly->first;
+		const u32 count = poly->count;
+		if (last_poly != nullptr && last_poly->count != 0
+				&& (joins != nullptr ? joins[poly - begin] != 0 : merge && poly->equivalentIgnoreCullingDirection(*last_poly)))
 		{
-			ctx.idx.push_back(~0);
-			dupe_next_vtx = poly->isp.CullMode >= 2 && poly->isp.CullMode != last_poly->isp.CullMode;
-			first_index = last_poly->first;
+			*out++ = ~0u;
+			duplicate = poly->isp.CullMode >= 2 && poly->isp.CullMode != last_poly->isp.CullMode;
+			poly->count = 0;
 		}
 		else
 		{
 			last_poly = poly;
-			first_index = ctx.idx.size();
+			poly->first = out - base;
 		}
-		int last_good_vtx = -1;
-		for (u32 i = 0; i < poly->count; i++)
+
+		// Emit contiguous runs. Only the first vertex of a run can be duplicated.
+		const bool check = !poly->isNaomi2();
+		const Vertex *verts = ctx.verts.data();
+		u32 i = 0;
+		while (i < count)
 		{
-			const Vertex& vtx = ctx.verts[poly->first + i];
-			if (!poly->isNaomi2() && is_vertex_inf(vtx))
+			if (check && is_vertex_inf(verts[firstVertex + i]))
 			{
-				bool odd = i & 1;
-				while (i < poly->count - 1)
-				{
-					odd = !odd;
-					const Vertex& next_vtx = ctx.verts[poly->first + i + 1];
-					if (!is_vertex_inf(next_vtx))
-					{
-						if (poly->count - (i + 1) < 3)
-							// skip remaining incomplete triangle
-							i = poly->count - 1;
-						else
-						{
-							if (last_good_vtx >= 0)
-								// reset the strip
-								ctx.idx.push_back(~0);
-							if (odd && poly->isp.CullMode >= 2)
-								// repeat next vertex to get culling right
-								dupe_next_vtx = true;
-						}
-						break;
-					}
-					i++;
-				}
+				const bool hadVertex = i != 0;
+				do {
+					++i;
+				} while (i < count && is_vertex_inf(verts[firstVertex + i]));
+				if (count - i < 3)
+					break;
+				if (hadVertex)
+					*out++ = ~0u;
+				duplicate |= (i & 1) && poly->isp.CullMode >= 2;
 			}
-			else
+			if (duplicate)
 			{
-				last_good_vtx = poly->first + i;
-				if (dupe_next_vtx)
-				{
-					ctx.idx.push_back(last_good_vtx);
-					dupe_next_vtx = false;
-				}
-				ctx.idx.push_back(last_good_vtx);
+				*out++ = firstVertex + i;
+				duplicate = false;
 			}
+			do {
+				*out++ = firstVertex + i;
+				++i;
+			} while (i < count && (!check || !is_vertex_inf(verts[firstVertex + i])));
 		}
-		if (last_poly == poly)
-		{
-			poly->first = first_index;
-			poly->count = ctx.idx.size() - first_index;
-		}
-		else
-		{
-			last_poly->count = ctx.idx.size() - last_poly->first;
-			poly->count = 0;
-		}
+		last_poly->count = (out - base) - last_poly->first;
 	}
+	ctx.idx.resize(out - base);
 }
 
 //

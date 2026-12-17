@@ -49,6 +49,7 @@ using namespace vixl::aarch64;
 #include "emulator.h"
 #include "stdclass.h"
 #include "cfg/option.h"
+#include "cfg/game_defaults.h"
 #include "hw/sh4/dyna/waitloops.h"
 
 struct DynaRBI : RuntimeBlockInfo
@@ -58,6 +59,7 @@ struct DynaRBI : RuntimeBlockInfo
 	u32 Relink() override;
 #ifdef FLYCAST_A35_FIGHT_JIT
 	Condition exitFlags = al;
+	u8 delayedT = 29; // register tested by the relinkable exit
 	bool dynamicLink = false;
 	bool inlineDispatch = false;
 	bool geometryRegion = false;
@@ -76,6 +78,27 @@ private:
 
 static u64 jmp_stack;
 static Arm64UnwindInfo unwinder;
+
+// The main loop and all its blocks, including precompiled blocks and
+// fault stubs, must agree for the entire lifetime of this code cache.
+#ifdef FLYCAST_A35_FIGHT_JIT
+static bool pinFr;
+static bool pinInt;
+
+// Saving volatile lanes at C calls can cost more than a game's FR
+// traffic. Use measured defaults and allow an explicit override.
+static bool usePinnedFr()
+{
+	if (mmu_enabled())
+		return false;
+	if (config::Sh4PinFr != -1)
+		return config::Sh4PinFr == 1;
+	return config::defaultPinFr(settings.content.gameId);
+}
+#else
+static constexpr bool pinFr = false;
+static constexpr bool pinInt = false;
+#endif
 
 #ifdef FLYCAST_A35_FIGHT_JIT
 // Self-loop statistics. Blocks are counted when compiled. Iterations are
@@ -298,7 +321,14 @@ static bool useAuditJit(AuditPass pass)
 static bool useFastVector()
 {
 #ifdef FLYCAST_A35_FIGHT_JIT
-	return config::Sh4FastVector && settings.content.gameId == "RDC-0140";
+#if defined(LIBRETRO) && defined(NO_REND)
+	// host tests: FLYCAST_LR_FAST_VECTOR_ALL for every game
+	static const bool allGamesEnv = getenv("FLYCAST_LR_FAST_VECTOR_ALL") != nullptr;
+	if (allGamesEnv)
+		return config::Sh4FastVector;
+#endif
+	// single precision fipr/ftrv: not exact, so only where it was measured (DoA2) unless asked for every game
+	return config::Sh4FastVector && (config::Sh4FastVectorAllGames || settings.content.gameId == "RDC-0140");
 #else
 	return false;
 #endif
@@ -311,10 +341,18 @@ static DynaCode *slowWrites[4];
 #endif
 
 #ifdef FLYCAST_A35_FIGHT_JIT
-static DynaCode *slowReadToGpr[3][7];
-static DynaCode *slowReadToFpr[8];
-static DynaCode *slowReadToFprPair[8];
-static DynaCode *writeStoreQueueFromFpr[8];
+// Index by Rt so a rewritten access can also target a fixed register.
+static DynaCode *slowReadToGpr[3][26];
+static DynaCode *slowReadToFpr[20];
+static DynaCode *slowReadToFprPair[20];
+struct QueueStoreStub
+{
+	DynaCode *fromAddress;  // w0 contains the guest address
+	DynaCode *fromShift;    // x7 already contains the area
+};
+static QueueStoreStub writeStoreQueueFromFpr[2][20];
+static QueueStoreStub writeStoreQueueFromGpr[26];
+static QueueStoreStub writeStoreQueueChecked[2];
 #endif
 
 #ifdef FLYCAST_A35_JIT_MAP
@@ -489,8 +527,8 @@ public:
 			else
 			{
 				Ldr(*ret_reg, sh4_context_mem_operand(op.rs1._reg));
-				Ldr(w8, sh4_context_mem_operand(op.rs3._reg));
-				Add(*ret_reg, *ret_reg, w8);
+				Ldr(w7, sh4_context_mem_operand(op.rs3._reg));
+				Add(*ret_reg, *ret_reg, w7);
 			}
 		}
 		else if (!op.rs3.is_null())
@@ -521,6 +559,20 @@ public:
 	}
 
 #if defined(FLYCAST_A35) && !defined(STRICT_MODE)
+	static VRegister frLane(const shil_param& vector, unsigned i)
+	{
+		verify(vector._reg >= reg_fr_0 && vector._reg + 3 <= reg_fr_15);
+		return VRegister(S8 + vector._reg - reg_fr_0 + i, 32);
+	}
+
+	void loadFrVector(const shil_param& vector, const VRegister& dest)
+	{
+		// Deadcast's two independent pairs, then concatenate.
+		Zip1(dest.V2S(), frLane(vector, 0).V2S(), frLane(vector, 1).V2S());
+		Zip1(v7.V2S(), frLane(vector, 2).V2S(), frLane(vector, 3).V2S());
+		Ins(dest.V2D(), 1, v7.V2D(), 0);
+	}
+
 	bool gatherVector(const shil_param& param, const VRegister& result)
 	{
 		std::array<VRegister, 4> lanes{NoVReg, NoVReg, NoVReg, NoVReg};
@@ -578,7 +630,17 @@ public:
 			bool vectorInput0 = false;
 			bool vectorInput1 = false;
 #ifdef FLYCAST_A35_FIGHT_JIT
-			if (config::Sh4VectorLanes && !mmu_enabled())
+			if (pinFr && op.op == shop_fipr)
+			{
+				loadFrVector(op.rs1, v0);
+				vectorInput0 = true;
+				if (op.rs1._reg != op.rs2._reg)
+				{
+					loadFrVector(op.rs2, v1);
+					vectorInput1 = true;
+				}
+			}
+			else if (!pinFr && config::Sh4VectorLanes && !mmu_enabled())
 			{
 				// Wide destinations flush their scalar mappings at OpBegin, so
 				// gather any live inputs while those mappings are still valid.
@@ -601,8 +663,8 @@ public:
 			case shop_ifb:	// Interpreter fallback
 				if (op.rs1._imm)	// if NeedPC()
 				{
-					Mov(w10, op.rs2._imm);
-					Str(w10, sh4_context_mem_operand(&sh4ctx.pc));
+					Mov(w2, op.rs2._imm);
+					Str(w2, sh4_context_mem_operand(&sh4ctx.pc));
 				}
 
 				Mov(x0, x28);
@@ -627,7 +689,10 @@ public:
 #ifdef FLYCAST_A35_FIGHT_JIT
 					if (writeBranchRegister)
 					{
-						if (op.rs2.is_imm())
+						if (op.op == shop_jcond && !region && op.rs1.is_r32i()
+								&& op.rs1._reg == reg_sr_T && op.rs2.is_null() && regalloc.PinDelayedT())
+							static_cast<DynaRBI *>(block)->delayedT = regalloc.MapRegister(op.rs1).GetCode();
+						else if (op.rs2.is_imm())
 							Add(w29, regalloc.MapRegister(op.rs1), op.rs2._imm);
 						else
 							Mov(w29, regalloc.MapRegister(op.rs1));
@@ -648,6 +713,20 @@ public:
 				verify(op.rd.is_reg());
 				verify(op.rs1.is_reg() || op.rs1.is_imm());
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+				if ((op.rs1.is_reg() || op.rs1._imm == 0) && regalloc.CanStoreResult(op.rd))
+				{
+					const auto slot = sh4_context_mem_operand(op.rd._reg);
+					if (op.rs1.is_imm())
+						Str(wzr, slot);
+					else if (regalloc.IsAllocf(op.rs1))
+						Str(regalloc.MapVRegister(op.rs1), slot);
+					else
+						Str(regalloc.MapRegister(op.rs1), slot);
+					regalloc.StoredResult(op.rd);
+					break;
+				}
+#endif
 				if (regalloc.IsAllocf(op.rd))
 				{
 					const VRegister rd = regalloc.MapVRegister(op.rd);
@@ -675,11 +754,21 @@ public:
 					verify(op.rd.is_reg());
 					verify(op.rs1.is_reg() || op.rs1.is_imm());
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+					if (regalloc.IsAllocf(op.rs1) && regalloc.CanStoreResult(op.rd))
+					{
+						// DR/XD lanes are consecutive 32-bit slots within STP range.
+						Stp(regalloc.MapVRegister(op.rs1, 0), regalloc.MapVRegister(op.rs1, 1),
+								sh4_context_mem_operand(op.rd._reg));
+						regalloc.StoredResult(op.rd);
+						break;
+					}
+#endif
 					if (!regalloc.IsAllocf(op.rd))
 					{
 						verify(!regalloc.IsAllocf(op.rs1));
-						shil_param_to_host_reg(op.rs1, x15);
-						host_reg_to_shil_param(op.rd, x15);
+						shil_param_to_host_reg(op.rs1, x6);
+						host_reg_to_shil_param(op.rd, x6);
 					}
 					else
 					{
@@ -713,9 +802,23 @@ public:
 				break;
 
 			case shop_sync_sr:
-				GenCallRuntime(UpdateSR);
+#ifdef FLYCAST_A35_FIGHT_JIT
+				if (settings.platform.isArcade() && !mmu_enabled())
+				{
+					emitSyncSr();
+					break;
+				}
+#endif
+				GenCallRuntime(UpdateSR, FrCall::Light);
 				break;
 			case shop_sync_fpscr:
+#ifdef FLYCAST_A35_FIGHT_JIT
+				if (settings.platform.isArcade() && !mmu_enabled())
+				{
+					emitSyncFpscr();
+					break;
+				}
+#endif
 				Mov(x0, x28);
 				GenCallRuntime(Sh4Context::UpdateFPSCR);
 				break;
@@ -724,9 +827,9 @@ public:
 				{
 					const Register rs1 = regalloc.MapRegister(op.rs1);
 					const Register rd = regalloc.MapRegister(op.rd);
-					Mov(w9, Operand(rs1, LSR, 16));
+					Mov(w1, Operand(rs1, LSR, 16));
 					Rev16(rd, rs1);
-					Bfi(rd, w9, 16, 16);
+					Bfi(rd, w1, 16, 16);
 				}
 				break;
 
@@ -938,20 +1041,20 @@ public:
 						// Branch-free. A negative amount n gives a right shift by
 						// (~n & 31) + 1, which is 1..32: shift by 1, then by ~n & 31.
 						const Register rs2 = regalloc.MapRegister(op.rs2);
-						Lsl(w9, reg1, rs2);				// uses rs2 & 31
-						Mvn(w10, rs2);
+						Lsl(w1, reg1, rs2);				// uses rs2 & 31
+						Mvn(w2, rs2);
 						if (op.op == shop_shld)
 						{
-							Lsr(w11, reg1, 1);
-							Lsr(w11, w11, w10);
+							Lsr(w3, reg1, 1);
+							Lsr(w3, w3, w2);
 						}
 						else
 						{
-							Asr(w11, reg1, 1);
-							Asr(w11, w11, w10);
+							Asr(w3, reg1, 1);
+							Asr(w3, w3, w2);
 						}
 						Tst(rs2, 0x80000000);
-						Csel(regalloc.MapRegister(op.rd), w11, w9, ne);
+						Csel(regalloc.MapRegister(op.rd), w3, w1, ne);
 						break;
 					}
 #endif
@@ -1066,9 +1169,9 @@ public:
 					{
 						reg2 = regalloc.MapRegister(op.rs2);
 					}
-					Uxth(w10, regalloc.MapRegister(op.rs1));
-					Uxth(w11, reg2);
-					Mul(regalloc.MapRegister(op.rd), w10, w11);
+					Uxth(w2, regalloc.MapRegister(op.rs1));
+					Uxth(w3, reg2);
+					Mul(regalloc.MapRegister(op.rd), w2, w3);
 				}
 				break;
 			case shop_mul_s16:
@@ -1083,9 +1186,9 @@ public:
 					{
 						reg2 = regalloc.MapRegister(op.rs2);
 					}
-					Sxth(w10, regalloc.MapRegister(op.rs1));
-					Sxth(w11, reg2);
-					Mul(regalloc.MapRegister(op.rd), w10, w11);
+					Sxth(w2, regalloc.MapRegister(op.rs1));
+					Sxth(w3, reg2);
+					Mul(regalloc.MapRegister(op.rd), w2, w3);
 				}
 				break;
 			case shop_mul_i32:
@@ -1137,16 +1240,16 @@ public:
 						shil_chf[op.op](&op);
 						break;
 					}
-					const Register r1 = intOperand(op.rs1, w9);
-					const Register r2 = intOperand(op.rs2, w10);
-					const Register r3 = intOperand(op.rs3, w11);
-					Mov(w12, r1);					// x12 = r3:r1
-					Bfi(x12, r3.X(), 32, 32);
-					Mov(w13, r2);					// zero-extended divisor
-					Udiv(x14, x12, x13);
-					Msub(x15, x14, x13, x12);		// remainder
-					Mov(regalloc.MapRegister(op.rd), w14);
-					Mov(regalloc.MapRegister(op.rd2), w15);
+					const Register r1 = intOperand(op.rs1, w1);
+					const Register r2 = intOperand(op.rs2, w2);
+					const Register r3 = intOperand(op.rs3, w3);
+					Mov(w4, r1);					// x4 = r3:r1
+					Bfi(x4, r3.X(), 32, 32);
+					Mov(w5, r2);					// zero-extended divisor
+					Udiv(x6, x4, x5);
+					Msub(x7, x6, x5, x4);		// remainder
+					Mov(regalloc.MapRegister(op.rd), w6);
+					Mov(regalloc.MapRegister(op.rd2), w7);
 				}
 				break;
 
@@ -1157,27 +1260,27 @@ public:
 						shil_chf[op.op](&op);
 						break;
 					}
-					const Register r1 = intOperand(op.rs1, w9);
-					const Register r2 = intOperand(op.rs2, w10);
-					const Register r3 = intOperand(op.rs3, w11);
-					Mov(w12, r1);					// x12 = r3:r1
-					Bfi(x12, r3.X(), 32, 32);
-					Cmp(x12, 0);					// 1's complement -> 2's complement
-					Cinc(x12, x12, lt);
-					Sxtw(x13, r2);
-					Sdiv(x14, x12, x13);			// quotient, low 32 bits used
-					Msub(w15, w14, w13, w12);		// remainder = dividend - quo * r2
+					const Register r1 = intOperand(op.rs1, w1);
+					const Register r2 = intOperand(op.rs2, w2);
+					const Register r3 = intOperand(op.rs3, w3);
+					Mov(w4, r1);					// x4 = r3:r1
+					Bfi(x4, r3.X(), 32, 32);
+					Cmp(x4, 0);					// 1's complement -> 2's complement
+					Cinc(x4, x4, lt);
+					Sxtw(x5, r2);
+					Sdiv(x6, x4, x5);			// quotient, low 32 bits used
+					Msub(w7, w6, w5, w4);		// remainder = dividend - quo * r2
 					// 2's complement -> 1's complement
 					Eor(w0, r3, r2);				// signs differ: quo--
-					Sub(w1, w14, 1);
+					Sub(w1, w6, 1);
 					Tst(w0, 0x80000000);
-					Csel(w14, w1, w14, ne);
+					Csel(w6, w1, w6, ne);
 					And(w0, r3, r2);				// both negative: rem--
-					Sub(w1, w15, 1);
+					Sub(w1, w7, 1);
 					Tst(w0, 0x80000000);
-					Csel(w15, w1, w15, ne);
-					Mov(regalloc.MapRegister(op.rd), w14);
-					Mov(regalloc.MapRegister(op.rd2), w15);
+					Csel(w7, w1, w7, ne);
+					Mov(regalloc.MapRegister(op.rd), w6);
+					Mov(regalloc.MapRegister(op.rd2), w7);
 				}
 				break;
 
@@ -1188,22 +1291,22 @@ public:
 						shil_chf[op.op](&op);
 						break;
 					}
-					const Register a = intOperand(op.rs1, w9);
-					const Register b = intOperand(op.rs2, w10);
-					const Register t = intOperand(op.rs3, w11);
+					const Register a = intOperand(op.rs1, w1);
+					const Register b = intOperand(op.rs2, w2);
+					const Register t = intOperand(op.rs3, w3);
 					// Positive quotient: T & 1 ? a : a - b
-					Sub(w12, a, b);
+					Sub(w4, a, b);
 					Tst(t, 1);
-					Csel(w12, a, w12, ne);
+					Csel(w4, a, w4, ne);
 					// Negative quotient: a' = b > 0 ? a - 1 : a, then T & 1 ? a' + b : a'
-					Sub(w13, a, 1);
+					Sub(w5, a, 1);
 					Cmp(b, 0);
-					Csel(w13, w13, a, gt);
-					Add(w14, w13, b);
+					Csel(w5, w5, a, gt);
+					Add(w6, w5, b);
 					Tst(t, 1);
-					Csel(w13, w14, w13, ne);
+					Csel(w5, w6, w5, ne);
 					Tst(t, 0x80000000);
-					Csel(regalloc.MapRegister(op.rd), w13, w12, ne);
+					Csel(regalloc.MapRegister(op.rd), w5, w4, ne);
 				}
 				break;
 #endif
@@ -1236,10 +1339,14 @@ public:
 					}
 					else
 					{
-						Ldr(x9, sh4_context_mem_operand(&sh4ctx.doSqWrite));
+						Ldr(x2, sh4_context_mem_operand(&sh4ctx.doSqWrite));
+						syncInt(false, true);
+						preserveFloats(false, FrCall::Light);
 						if (usesCycleRegister())
 							StoreCycleCounter(w26);
-						Blr(x9);
+						Blr(x2);
+						preserveFloats(true, FrCall::Light);
+						syncInt(true, true);
 						if (usesCycleRegister())
 							LoadCycleCounter(w26);
 					}
@@ -1364,7 +1471,7 @@ public:
 
 #if defined(FLYCAST_A35) && !defined(STRICT_MODE)
 			// Match the canonical operations' double precision and addition order.
-			// The allocator flushes vector operands to the guest context.
+			// When pinned, gather inputs before overwriting any result lane.
 			case shop_fipr:
 			{
 				if (useFastVector())
@@ -1411,56 +1518,83 @@ public:
 			}
 
 			case shop_ftrv:
+				if (!pinFr && !vectorInput0)
+					Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
+				// Both XF matrix pairs fit the scaled LDP displacement.
+				Ldp(q1, q2, MemOperand(x28, op.rs2.reg_offset()));
+				Ldp(q3, q4, MemOperand(x28, op.rs2.reg_offset() + 32));
 				if (useFastVector())
 				{
-					if (!vectorInput0)
-						Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
-					Add(x9, x28, op.rs2.reg_offset());
-					Ldp(q1, q2, MemOperand(x9));
-					Ldp(q3, q4, MemOperand(x9, 32));
-					Fmul(v5.V4S(), v1.V4S(), s0, 0);
-					Fmla(v5.V4S(), v2.V4S(), s0, 1);
-					Fmla(v5.V4S(), v3.V4S(), s0, 2);
-					Fmla(v5.V4S(), v4.V4S(), s0, 3);
-					Str(q5, sh4_context_mem_operand(op.rd._reg));
+					// The scalar multipliers already occupy lane zero.
+					// FV groups are aligned. If src == dest the first FMUL
+					// consumes lane zero before replacing that host register.
+					const VRegister result = pinFr ? frLane(op.rd, 0).V4S() : v5.V4S();
+					Fmul(result, v1.V4S(), pinFr ? frLane(op.rs1, 0) : s0, 0);
+					Fmla(result, v2.V4S(), pinFr ? frLane(op.rs1, 1) : s0, pinFr ? 0 : 1);
+					Fmla(result, v3.V4S(), pinFr ? frLane(op.rs1, 2) : s0, pinFr ? 0 : 2);
+					Fmla(result, v4.V4S(), pinFr ? frLane(op.rs1, 3) : s0, pinFr ? 0 : 3);
+					if (pinFr)
+						for (unsigned i = 1; i < 4; ++i)
+							Dup(frLane(op.rd, i), result, i);
+					else
+						Str(q5, sh4_context_mem_operand(op.rd._reg));
 					break;
 				}
-				if (!vectorInput0)
-					Ldr(q0, sh4_context_mem_operand(op.rs1._reg));
-				Add(x9, x28, op.rs2.reg_offset());
-				Ldp(q1, q2, MemOperand(x9));
-				Ldp(q3, q4, MemOperand(x9, 32));
-				Fcvtl(v5.V2D(), v0.V2S());
-				Fcvtl2(v6.V2D(), v0.V4S());
+				if (pinFr)
+				{
+					Zip1(v5.V2S(), frLane(op.rs1, 0).V2S(), frLane(op.rs1, 1).V2S());
+					Zip1(v6.V2S(), frLane(op.rs1, 2).V2S(), frLane(op.rs1, 3).V2S());
+					Fcvtl(v5.V2D(), v5.V2S());
+					Fcvtl(v6.V2D(), v6.V2S());
+				}
+				else
+				{
+					Fcvtl(v5.V2D(), v0.V2S());
+					Fcvtl2(v6.V2D(), v0.V4S());
+				}
 				Fcvtl(v7.V2D(), v1.V2S());
-				Fcvtl2(v16.V2D(), v1.V4S());
+				Fcvtl2(v28.V2D(), v1.V4S());
 				Fmul(v7.V2D(), v7.V2D(), d5, 0);
-				Fmul(v16.V2D(), v16.V2D(), d5, 0);
-				Fcvtl(v17.V2D(), v2.V2S());
-				Fcvtl2(v18.V2D(), v2.V4S());
-				Fmla(v7.V2D(), v17.V2D(), d5, 1);
-				Fmla(v16.V2D(), v18.V2D(), d5, 1);
-				Fcvtl(v17.V2D(), v3.V2S());
-				Fcvtl2(v18.V2D(), v3.V4S());
-				Fmla(v7.V2D(), v17.V2D(), d6, 0);
-				Fmla(v16.V2D(), v18.V2D(), d6, 0);
-				Fcvtl(v17.V2D(), v4.V2S());
-				Fcvtl2(v18.V2D(), v4.V4S());
-				Fmla(v7.V2D(), v17.V2D(), d6, 1);
-				Fmla(v16.V2D(), v18.V2D(), d6, 1);
-				Fcvtn(v0.V2S(), v7.V2D());
-				Fcvtn2(v0.V4S(), v16.V2D());
-				Str(q0, sh4_context_mem_operand(op.rd._reg));
+				Fmul(v28.V2D(), v28.V2D(), d5, 0);
+				Fcvtl(v29.V2D(), v2.V2S());
+				Fcvtl2(v30.V2D(), v2.V4S());
+				Fmla(v7.V2D(), v29.V2D(), d5, 1);
+				Fmla(v28.V2D(), v30.V2D(), d5, 1);
+				Fcvtl(v29.V2D(), v3.V2S());
+				Fcvtl2(v30.V2D(), v3.V4S());
+				Fmla(v7.V2D(), v29.V2D(), d6, 0);
+				Fmla(v28.V2D(), v30.V2D(), d6, 0);
+				Fcvtl(v29.V2D(), v4.V2S());
+				Fcvtl2(v30.V2D(), v4.V4S());
+				Fmla(v7.V2D(), v29.V2D(), d6, 1);
+				Fmla(v28.V2D(), v30.V2D(), d6, 1);
+				if (pinFr)
+				{
+					const VRegister lo = frLane(op.rd, 0).V2S();
+					const VRegister hi = frLane(op.rd, 2).V2S();
+					Fcvtn(lo, v7.V2D());
+					Fcvtn(hi, v28.V2D());
+					Dup(frLane(op.rd, 1), lo, 1);
+					Dup(frLane(op.rd, 3), hi, 1);
+				}
+				else
+				{
+					Fcvtn(v0.V2S(), v7.V2D());
+					Fcvtn2(v0.V4S(), v28.V2D());
+					Str(q0, sh4_context_mem_operand(op.rd._reg));
+				}
 				break;
 #endif
 
 			case shop_frswap:
-				Add(x9, x28, op.rs1.reg_offset());
-				Add(x10, x28, op.rd.reg_offset());
-				Ld4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x9));
-				Ld4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x10));
-				St4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x9));
-				St4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x10));
+				syncFr(false);
+				Add(x1, x28, op.rs1.reg_offset());
+				Add(x2, x28, op.rd.reg_offset());
+				Ld4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x1));
+				Ld4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x2));
+				St4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x1));
+				St4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x2));
+				syncFr(true);
 				break;
 
 			case shop_cvt_f2i_t:
@@ -1506,7 +1640,7 @@ public:
 		CheckBlock(force_checks, block);
 
 		// run register allocator
-		regalloc.DoAlloc(block);
+		regalloc.DoAlloc(block, pinFr, pinInt);
 
 #ifdef FLYCAST_A35_FIGHT_JIT
 		// A block that branches back to its own start can iterate with its
@@ -1583,12 +1717,13 @@ public:
 		if (!usesCycleRegister())
 			StoreCycleCounter(w1);
 		// config::WaitLoopSkip: a known wait loop goes by without running while nothing changes
-		// (waitloops.cpp). The hook moves the cycle counter in memory, so not with the cycle register.
-		if (config::WaitLoopSkip != 0 && !usesCycleRegister())
+		// (waitloops.cpp). The hook moves the cycle counter in memory: GenCallRuntime stores the cycle
+		// register there before the call and loads it back after.
+		if (config::WaitLoopSkip != 0)
 			if (waitloops::Hook hook = waitloops::hookFor(block))
 			{
 				Mov(w0, block->vaddr);
-				GenCallRuntime(hook);
+				GenCallRuntime(hook, FrCall::Light);
 			}
 #ifdef FLYCAST_A35
 		// Issue the block's first guest register loads back to back so the
@@ -1611,6 +1746,7 @@ public:
 		// synthetic pc_dyn register is then never allocated or stored.
 		const bool keepBranchState = (config::Sh4BranchState || selfLoop) && !mmu_enabled();
 		auto& armBlock = *static_cast<DynaRBI *>(block);
+		armBlock.delayedT = 29;
 		armBlock.dynamicLink = config::Sh4DynamicLink && !mmu_enabled();
 		block->twoEntryDispatch = armBlock.dynamicLink && config::Sh4TwoEntryDispatch;
 		armBlock.inlineDispatch = useAuditJit(InlineDispatch) && !mmu_enabled();
@@ -1722,9 +1858,9 @@ public:
 			{
 				Label dispatch;
 				Tbnz(w26, 31, &dispatch);
-				Ldr(x9, reinterpret_cast<uintptr_t>(writable));
-				Ldrb(w9, MemOperand(x9));
-				Cbz(w9, &bodyLabels[successor - blocks.begin()]);
+				Ldr(x1, reinterpret_cast<uintptr_t>(writable));
+				Ldrb(w1, MemOperand(x1));
+				Cbz(w1, &bodyLabels[successor - blocks.begin()]);
 				Bind(&dispatch);
 			}
 			regalloc.LoopWriteback();
@@ -1736,7 +1872,7 @@ public:
 		for (size_t i = 0; i < blocks.size(); ++i)
 		{
 			this->block = blocks[i].get();
-			regalloc.DoAlloc(block);
+			regalloc.DoAlloc(block, pinFr, pinInt);
 			regalloc.PinRegionRegisters(geometryRegisters);
 			if (i == 0)
 				regalloc.LoopPreload();
@@ -1752,9 +1888,9 @@ public:
 			if (BET_GET_CLS(block->BlockType) == BET_CLS_COND)
 			{
 				Label notTaken;
-				const Register& condition = block->has_jcond ? w29 : w11;
+				const Register& condition = block->has_jcond ? w29 : w3;
 				if (!block->has_jcond)
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+					Ldr(w3, sh4_context_mem_operand(&sh4ctx.sr.T));
 				if (block->BlockType == BET_Cond_1)
 					Tbz(condition, 0, &notTaken);
 				else
@@ -1806,12 +1942,14 @@ public:
 			if (!block->has_jcond)
 			{
 				eReg host;
-				if (regalloc.PinnedHostReg(reg_sr_T, host))
+				if (pinInt)
+					condition = w19;
+				else if (regalloc.PinnedHostReg(reg_sr_T, host))
 					condition = Register(host, 32);
 				else
 				{
 					// T is not touched by this block, or only through the context
-					condition = w11;
+					condition = w3;
 					Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
 				}
 			}
@@ -1830,10 +1968,10 @@ public:
 		EnsureCodeSize(edge, 1);
 		if (config::Sh4SelfLoops == 2)
 		{
-			Mov(x9, reinterpret_cast<uintptr_t>(&selfLoopStats.iterations));
-			Ldr(x10, MemOperand(x9));
-			Add(x10, x10, 1);
-			Str(x10, MemOperand(x9));
+			Mov(x1, reinterpret_cast<uintptr_t>(&selfLoopStats.iterations));
+			Ldr(x2, MemOperand(x1));
+			Add(x2, x2, 1);
+			Str(x2, MemOperand(x1));
 		}
 		B(&loopHead);
 
@@ -1888,8 +2026,8 @@ public:
 			break;
 
 		case CPT_u64rvH:
-			Lsr(x10, x0, 32);
-			host_reg_to_shil_param(*prm, w10);
+			Lsr(x2, x0, 32);
+			host_reg_to_shil_param(*prm, w2);
 			break;
 
 		case CPT_f32rv:
@@ -1987,8 +2125,8 @@ public:
 	void GenReadMemorySlow(u32 size)
 	{
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
-#ifdef FLYCAST_A35_REGISTER_CYCLES
-		if (usesCycleRegister())
+#if defined(FLYCAST_A35_REGISTER_CYCLES) || defined(FLYCAST_A35_FIGHT_JIT)
+		if (usesCycleRegister() || pinFr)
 		{
 			GenCall(slowReads[31 - __builtin_clz(size)]);
 			EnsureCodeSize(start_instruction, read_memory_rewrite_size);
@@ -2024,8 +2162,8 @@ public:
 	void GenWriteMemorySlow(u32 size)
 	{
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
-#ifdef FLYCAST_A35_REGISTER_CYCLES
-		if (usesCycleRegister())
+#if defined(FLYCAST_A35_REGISTER_CYCLES) || defined(FLYCAST_A35_FIGHT_JIT)
+		if (usesCycleRegister() || pinFr)
 		{
 			GenCall(slowWrites[31 - __builtin_clz(size)]);
 			EnsureCodeSize(start_instruction, write_memory_rewrite_size);
@@ -2068,25 +2206,37 @@ public:
 		const u32 index = 31 - __builtin_clz(size);
 		auto *target = read ? slowReads[index] : slowWrites[index];
 #ifdef FLYCAST_A35_FIGHT_JIT
-		if (!read && floatOperand)
+		// x0 at the fault is unrelated to a direct register address.
+		// Recover Rn from the mask, then check the full address on every
+		// execution. Both entries keep the original two-slot patch site.
+		if (!read && usesCycleRegister() && (addressRegister != 0 || storeQueue))
 		{
-			if (storeQueue)
+			verify(size == 4 || size == 8);
+			const QueueStoreStub& stub = floatOperand ? writeStoreQueueFromFpr[size == 8][operandRegister - 8]
+					: operandRegister != 1 ? writeStoreQueueFromGpr[operandRegister]
+					: writeStoreQueueChecked[size == 8];
+			if (addressRegister != 0)
 			{
-				verify(writeStoreQueueFromFpr[operandRegister - 8] != nullptr);
-				GenCall(writeStoreQueueFromFpr[operandRegister - 8]);
-				Nop();
+				Mov(w0, Register(addressRegister, 32));
+				GenCall(stub.fromAddress);
 			}
 			else
 			{
-				Fmov(x1, VRegister(operandRegister, 64));
-				GenCall(slowWrites[index]);
+				Lsr(x7, x0, 26);
+				GenCall(stub.fromShift);
 			}
+			return;
+		}
+		if (!read && floatOperand)
+		{
+			Fmov(size == 8 ? x1 : w1, VRegister(operandRegister, size * 8));
+			GenCall(slowWrites[index]);
 			return;
 		}
 		if (read && floatOperand)
 			target = size == 8 ? slowReadToFprPair[operandRegister - 8] : slowReadToFpr[operandRegister - 8];
 		else if (read && operandRegister != 0)
-			target = slowReadToGpr[index][operandRegister - 19];
+			target = slowReadToGpr[index][operandRegister];
 #endif
 		if (storeQueue)
 			target = size == 4 ? writeStoreQueue32 : writeStoreQueue64;
@@ -2152,8 +2302,8 @@ public:
 		{
 			// Shift the live counter's sign into bit zero and fold it into T.
 			// Only T=0 with nonnegative remaining cycles can take the shortcut.
-			Orr(w9, condition, Operand(w26, LSR, 31));
-			Cbz(w9, &paired);
+			Orr(w1, condition, Operand(w26, LSR, 31));
+			Cbz(w1, &paired);
 			Tbnz(condition, 0, &tOne);
 		}
 		else
@@ -2162,8 +2312,9 @@ public:
 			// the injected N flag prevents the branch around the scheduler.
 			Ccmp(w26, 0, NFlag, InvertCondition(exitFlags));
 			B(&paired, pl);
-			Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
-			Tbnz(w11, 0, &tOne);
+			if (!pinInt)
+				Ldr(w3, sh4_context_mem_operand(&sh4ctx.sr.T));
+			Tbnz(pinInt ? w19 : w3, 0, &tOne);
 		}
 		GenBranch((DynaCode *)zero->code);
 		Bind(&tOne);
@@ -2222,14 +2373,17 @@ public:
 
 			Label branch_not_taken;
 #ifdef FLYCAST_A35
-			// A delayed branch already saved T in w29 before its delay slot.
-			const Register& condition = block->has_jcond ? w29 : w11;
+			// A delayed branch snapshots T before the delay slot, either
+			// by pinning its callee-saved register or copying it to w29.
 #ifdef FLYCAST_A35_FIGHT_JIT
-			const Condition exitFlags = static_cast<DynaRBI *>(block)->exitFlags;
+			const auto& armBlock = *static_cast<DynaRBI *>(block);
+			const Register condition(block->has_jcond ? armBlock.delayedT : (pinInt ? 19 : 3), 32);
+			const Condition exitFlags = armBlock.exitFlags;
 #else
+			const Register& condition = block->has_jcond ? w29 : w3;
 			const Condition exitFlags = al;
 #endif
-			if (!block->has_jcond && exitFlags == al)
+			if (!block->has_jcond && exitFlags == al && !pinInt)
 				Ldr(condition, sh4_context_mem_operand(&sh4ctx.sr.T));
 			const auto branchOnT = [&](Label& label, bool whenSet) {
 				if (exitFlags != al)
@@ -2264,11 +2418,11 @@ public:
 			branchOnT(branch_not_taken, (block->BlockType & 1) == 0);
 #else
 			if (block->has_jcond)
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
+					Ldr(w3, sh4_context_mem_operand(&sh4ctx.jdyn));
 				else
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+					Ldr(w3, sh4_context_mem_operand(&sh4ctx.sr.T));
 
-				Cmp(w11, block->BlockType & 1);
+				Cmp(w3, block->BlockType & 1);
 
 				B(ne, &branch_not_taken);
 #endif
@@ -2399,8 +2553,8 @@ public:
 					Ubfx(w1, w29, 1, 24);
 				else
 					Ubfx(w1, w29, 1, 23);
-				Ldr(x15, MemOperand(x2, x1, LSL, 3));	// Get block entry point
-				Br(x15);
+				Ldr(x7, MemOperand(x2, x1, LSL, 3));	// Get block entry point
+				Br(x7);
 				// sadly no any easy way to check this at compile time
 				verify(GetBuffer()->GetCursorOffset() - start == 6 * 4);
 			}
@@ -2423,9 +2577,21 @@ public:
 
 			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
 
-			GenCallRuntime(UpdateINTC);
-
-			Ldr(w29, sh4_context_mem_operand(&sh4ctx.pc));
+			{
+				Label done;
+#ifdef FLYCAST_A35_FIGHT_JIT
+				// Check after the delay slot, just like UpdateINTC. An
+				// interrupt can already be pending before the SR write.
+				if (settings.platform.isArcade())
+				{
+					Ldr(w0, sh4_context_mem_operand(&sh4ctx.interrupt_pend));
+					Cbz(w0, &done);
+				}
+#endif
+				GenCallRuntime(UpdateINTC, FrCall::Light);
+				Ldr(w29, sh4_context_mem_operand(&sh4ctx.pc));
+				Bind(&done);
+			}
 			GenBranch(arm64_no_update);
 
 			break;
@@ -2497,8 +2663,16 @@ public:
 
 	void GenMainloop()
 	{
+#ifdef FLYCAST_A35_FIGHT_JIT
+		cacheFullMmu = mmu_enabled();
+		pinFr = usePinnedFr();
+		// usesCycleRegister() excludes full MMU for this cache.
+		// Geometry audit has its own cross-block integer convention.
+		pinInt = usesCycleRegister() && settings.platform.isConsole()
+				&& config::Sh4GeometryRegion == 0;
+#endif
 		const int callLinkOffset = 160;
-		const int extraFrameSize = usesCycleRegister() ? 16 : 0;
+		const int extraFrameSize = pinFr ? 32 : usesCycleRegister() ? 16 : 0;
 		const int stackFrameSize = callLinkOffset + extraFrameSize;
 		Label no_update;
 		Label intc_sched;
@@ -2511,7 +2685,11 @@ public:
 
 		// Not yet compiled block stub
 		// WARNING: this function must be at a fixed address, or transitioning to mmu will fail (switch)
+#ifdef FLYCAST_A35_FIGHT_JIT
+		verify((uintptr_t)ngen_FailedToFindBlock == (uintptr_t)CC_RW2RX(GetCursorAddress<uintptr_t>()));
+#else
 		rdv_SetFailedToFindBlockHandler((void (*)())CC_RW2RX(GetCursorAddress<uintptr_t>()));
+#endif
 		if (mmu_enabled())
 		{
 			GenCallRuntime(rdv_FailedToFindBlock_pc);
@@ -2591,6 +2769,8 @@ public:
 			if (usesCycleRegister())
 				LoadCycleCounter(w26);
 		}
+		syncInt(true);
+		syncFr(true);
 		Label do_interrupts;
 
 		// w29 is next_pc
@@ -2629,6 +2809,8 @@ public:
 		Br(x0);
 
 		Bind(&end_mainloop);
+		syncInt(false);
+		syncFr(false);
 		if (usesCycleRegister())
 			StoreCycleCounter(w26);
 		if (mmu_enabled())
@@ -2706,8 +2888,8 @@ public:
 		// w0: vaddr
 		checkBlockFpu = GetCursorAddress<DynaCode *>();
 		Label fpu_enabled;
-		Ldr(w10, sh4_context_mem_operand(&sh4ctx.sr.status));
-		Tbz(w10, 15, &fpu_enabled);			// test SR.FD bit
+		Ldr(w2, sh4_context_mem_operand(&sh4ctx.sr.status));
+		Tbz(w2, 15, &fpu_enabled);			// test SR.FD bit
 
 		Mov(w1, Sh4Ex_FpuDisabled);	// exception code
 		GenCallRuntime(Do_Exception);
@@ -2764,8 +2946,11 @@ public:
 		Label writeStoreQueue32Label;
 		Bind(&writeStoreQueue32Label);
 		Lsr(x7, x0, 26);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		writeStoreQueueChecked[0] = { GetLabelAddress<DynaCode *>(&writeStoreQueue32Label), GetCursorAddress<DynaCode *>() };
+#endif
 		Cmp(x7, 0x38);
-		if (usesCycleRegister())
+		if (usesCycleRegister() || pinFr)
 			B(ne, &writeMemory32);
 		else
 			GenBranchRuntime(addrspace::write32, Condition::ne);
@@ -2776,8 +2961,11 @@ public:
 		Label writeStoreQueue64Label;
 		Bind(&writeStoreQueue64Label);
 		Lsr(x7, x0, 26);
+#ifdef FLYCAST_A35_FIGHT_JIT
+		writeStoreQueueChecked[1] = { GetLabelAddress<DynaCode *>(&writeStoreQueue64Label), GetCursorAddress<DynaCode *>() };
+#endif
 		Cmp(x7, 0x38);
-		if (usesCycleRegister())
+		if (usesCycleRegister() || pinFr)
 			B(ne, &writeMemory64);
 		else
 			GenBranchRuntime(addrspace::write64, Condition::ne);
@@ -2794,10 +2982,10 @@ public:
 				Uxtb(w1, w1);
 			else if (narrowTo == 16)
 				Uxth(w1, w1);
-			if (usesCycleRegister())
+			if (usesCycleRegister() || pinFr)
 			{
 				Str(lr, MemOperand(sp, callLinkOffset));
-				GenCallRuntime(handler);
+				GenCallRuntime(handler, FrCall::Memory);
 				if (gpr.IsValid())
 					Mov(gpr, w0);
 				if (fpr.IsValid())
@@ -2822,33 +3010,45 @@ public:
 #ifdef FLYCAST_A35_FIGHT_JIT
 		if (usesCycleRegister())
 		{
-			for (unsigned i = 0; i < 7; ++i)
+			// A site that hit a store queue once may later address ordinary
+			// memory. Only the fallback needs the ABI copy into w1 or x1.
+			const auto queueStub = [this](const CPURegister& value) {
+				QueueStoreStub stub;
+				stub.fromAddress = GetCursorAddress<DynaCode *>();
+				Lsr(x7, x0, 26);
+				stub.fromShift = GetCursorAddress<DynaCode *>();
+				Label other;
+				Cmp(x7, 0x38);
+				B(&other, ne);
+				And(x0, x0, 0x3f);
+				Str(value, MemOperand(x28, x0));
+				Ret();
+				Bind(&other);
+				if (value.IsRegister())
+					Mov(w1, value.W());
+				else
+					Fmov(value.Is64Bits() ? x1 : w1, VRegister(value.GetCode(), value.GetSizeInBits()));
+				GenBranch(slowWrites[value.Is64Bits() ? 3 : 2]);
+				return stub;
+			};
+			for (unsigned i = pinInt ? 8 : 19; i <= 25; ++i)
 			{
-				const Register result(19 + i, 32);
+				if (i >= 16 && i < 19)
+					continue;
+				const Register result(i, 32);
+				writeStoreQueueFromGpr[i] = queueStub(result);
 				slowReadToGpr[0][i] = memoryStub(addrspace::read8SX32, 0, result);
 				slowReadToGpr[1][i] = memoryStub(addrspace::read16SX32, 0, result);
 				slowReadToGpr[2][i] = memoryStub(addrspace::read32, 0, result);
 			}
-			for (unsigned i = 0; i < 8; ++i)
+			for (unsigned i = 0; i < (pinFr ? 20u : 8u); ++i)
 			{
 				slowReadToFpr[i] = memoryStub(addrspace::read32, 0, vixl::aarch64::NoReg, VRegister(8 + i, 32));
 				// Generate unconditionally: blocks read the options at compile time,
 				// which may be later than this stub table was built.
 				slowReadToFprPair[i] = memoryStub(addrspace::read64, 0, vixl::aarch64::NoReg, VRegister(8 + i, 64));
-				{
-					const VRegister value(8 + i, 64);
-					Label notStoreQueue;
-					writeStoreQueueFromFpr[i] = GetCursorAddress<DynaCode *>();
-					Lsr(x7, x0, 26);
-					Cmp(x7, 0x38);
-					B(&notStoreQueue, ne);
-					And(x0, x0, 0x3f);
-					Str(value, MemOperand(x28, x0));
-					Ret();
-					Bind(&notStoreQueue);
-					Fmov(x1, value);
-					GenBranch(slowWrites[3]);
-				}
+				writeStoreQueueFromFpr[0][i] = queueStub(VRegister(8 + i, 32));
+				writeStoreQueueFromFpr[1][i] = queueStub(VRegister(8 + i, 64));
 			}
 		}
 #endif
@@ -2896,9 +3096,158 @@ private:
 	// Runtime branches/calls need to be adjusted if rx space is different to rw space.
 	// Therefore can't mix GenBranch with GenBranchRuntime!
 
-	template <typename R, typename... P>
-	void GenCallRuntime(R (*function)(P...))
+#ifdef FLYCAST_A35_FIGHT_JIT
+	// OpBegin has published the new SR and flushed both R0-R7 banks.
+	// In privileged mode the effective RB is the actual RB bit. Leave
+	// bank changes and user mode (effective RB = 0) to UpdateSR.
+	void emitSyncSr()
 	{
+		Label slow, done;
+		Ldr(w0, sh4_context_mem_operand(&sh4ctx.sr.status));
+		Ldr(w1, sh4_context_mem_operand(&sh4ctx.old_sr.status));
+		Tbz(w0, 30, &slow);
+		Eor(w1, w1, w0);
+		Tbnz(w1, 29, &slow);
+		Str(w0, sh4_context_mem_operand(&sh4ctx.old_sr.status));
+
+		// SRdecode: BL blocks every source, otherwise the interrupt
+		// controller supplies the current mask for this IMASK level.
+		static_assert(offsetof(Sh4InterruptMasks, level) == 0);
+		static_assert(offsetof(Sh4InterruptMasks, enabled) == offsetof(Sh4InterruptMasks, pending) + 4);
+		Ldr(x2, reinterpret_cast<uintptr_t>(&sh4InterruptMasks));
+		Ubfx(w1, w0, 4, 4);
+		Ldp(w3, w4, MemOperand(x2, offsetof(Sh4InterruptMasks, pending)));
+		Ldr(w1, MemOperand(x2, x1, LSL, 2));
+		Tst(w0, 1u << 28);
+		And(w3, w3, w4);
+		Csinv(w1, wzr, w1, ne);
+		Str(w1, MemOperand(x2, offsetof(Sh4InterruptMasks, decoded)));
+		And(w3, w3, w1);
+		Str(w3, sh4_context_mem_operand(&sh4ctx.interrupt_pend));
+		B(&done);
+		Bind(&slow);
+		GenCallRuntime(UpdateSR, FrCall::Light);
+		Bind(&done);
+	}
+
+	// Arcade context switches repeatedly write an unchanged FPSCR
+	// or toggle FR to save and restore the two banks. OpBegin flushed
+	// all local float mappings. Pinned FR must use the full call on a
+	// swap so both banks are current before UpdateFPSCR exchanges them.
+	void emitSyncFpscr()
+	{
+		Label slow, commit, done;
+		Ldr(w0, sh4_context_mem_operand(reg_fpscr));
+		Ldr(w1, sh4_context_mem_operand(reg_old_fpscr));
+		Bic(w0, w0, 0x3f000); // clear CAUSE even on the unchanged path
+		Eor(w1, w1, w0);
+		Str(w0, sh4_context_mem_operand(reg_fpscr));
+		Cbz(w1, &done);
+		Tst(w1, 3); // RM
+		B(ne, &slow);
+		Tbnz(w1, 18, &slow); // DN
+		if (pinFr)
+			Tbnz(w1, 21, &slow);
+		else
+		{
+			Tbz(w1, 21, &commit);
+			Ldp(q0, q1, sh4_context_mem_operand(reg_fr_0));
+			Ldp(q2, q3, sh4_context_mem_operand(reg_fr_8));
+			Ldp(q4, q5, sh4_context_mem_operand(reg_xf_0));
+			Ldp(q6, q7, sh4_context_mem_operand(reg_xf_8));
+			Stp(q4, q5, sh4_context_mem_operand(reg_fr_0));
+			Stp(q6, q7, sh4_context_mem_operand(reg_fr_8));
+			Stp(q0, q1, sh4_context_mem_operand(reg_xf_0));
+			Stp(q2, q3, sh4_context_mem_operand(reg_xf_8));
+		}
+		Bind(&commit);
+		Str(w0, sh4_context_mem_operand(reg_old_fpscr));
+		B(&done);
+		Bind(&slow);
+		Mov(x0, x28);
+		GenCallRuntime(Sh4Context::UpdateFPSCR);
+		Bind(&done);
+	}
+#endif
+
+	// R0-R7 are caller-saved. Publish the active bank before
+	// entering C++ and pick up changes such as an SR bank switch on return.
+	// A direct PREF handler cannot change R14 or T and the ABI saves
+	// their registers. All other calls see the entire pinned set.
+	void syncInt(bool load, bool queue = false)
+	{
+		if (!pinInt)
+			return;
+		for (unsigned i = 0; i < 8; i += 2)
+		{
+			const Register a(8 + i, 32), b(9 + i, 32);
+			const auto slot = sh4_context_mem_operand(&sh4ctx.r[i]);
+			if (load)
+				Ldp(a, b, slot);
+			else
+				Stp(a, b, slot);
+		}
+		if (!queue)
+		{
+			if (load)
+			{
+				Ldr(w19, sh4_context_mem_operand(&sh4ctx.sr.T));
+				Ldr(w20, sh4_context_mem_operand(&sh4ctx.r[14]));
+			}
+			else
+			{
+				Str(w19, sh4_context_mem_operand(&sh4ctx.sr.T));
+				Str(w20, sh4_context_mem_operand(&sh4ctx.r[14]));
+			}
+		}
+	}
+
+	void syncFr(bool load, unsigned first = 0)
+	{
+		if (!pinFr)
+			return;
+		for (unsigned i = first; i < 16; i += 2)
+		{
+			const VRegister a(S8 + i, 32), b(S8 + i + 1, 32);
+			const auto slot = sh4_context_mem_operand((Sh4RegType)(reg_fr_0 + i));
+			if (load)
+				Ldp(a, b, slot);
+			else
+				Stp(a, b, slot);
+		}
+	}
+
+	// Full calls may read or replace architectural state (including
+	// fallback, canonical pointer operands and FPSCR bank switches).
+	// A light call cannot touch FR. The PCS already preserves s8..s15.
+	// Shared memory stubs can be entered from any allocation, including
+	// a rewritten two-instruction site, so save all local XF temporaries.
+	enum class FrCall { Full, Light, Memory };
+
+	void preserveFloats(bool load, FrCall call)
+	{
+		if (!pinFr)
+			return;
+		syncFr(load, call == FrCall::Full ? 0 : 8);
+		for (unsigned i = 0; i < 4; i += 2)
+		{
+			if (call != FrCall::Memory && !regalloc.regf_used((eFReg)(S24 + i))
+					&& !regalloc.regf_used((eFReg)(S25 + i)))
+				continue;
+			const VRegister a(S24 + i, 32), b(S25 + i, 32);
+			const MemOperand slot(sp, 176 + 4 * i);
+			if (load)
+				Ldp(a, b, slot);
+			else
+				Stp(a, b, slot);
+		}
+	}
+
+	template <typename R, typename... P>
+	void GenCallRuntime(R (*function)(P...), FrCall call = FrCall::Full)
+	{
+		syncInt(false);
+		preserveFloats(false, call);
 		if (usesCycleRegister())
 			StoreCycleCounter(w26);
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
@@ -2916,6 +3265,8 @@ private:
 		}
 		if (usesCycleRegister())
 			LoadCycleCounter(w26);
+		preserveFloats(true, call);
+		syncInt(true);
 	}
 
 	void GenCall(DynaCode *function)
@@ -3022,7 +3373,15 @@ private:
 				const VRegister low = regalloc.MapVRegister(op.rd, 0);
 				const VRegister high = regalloc.MapVRegister(op.rd, 1);
 				GenReadMemoryFast(op, opid, address.X(), w0, low.D());
-				Dup(high, low.V2S(), 1);
+				if (regalloc.CanStoreResult(op.rd))
+				{
+					// Both words already occupy one D register, including on
+					// return from the rewritten load. No scalar split needed.
+					Str(low.D(), sh4_context_mem_operand(op.rd._reg));
+					regalloc.StoredResult(op.rd);
+				}
+				else
+					Dup(high, low.V2S(), 1);
 				return;
 			}
 #endif
@@ -3121,14 +3480,14 @@ private:
 			{
 				// Need to call the handler twice
 				Mov(w0, addr);
-				GenCallRuntime((void (*)())ptr);
+				GenCallRuntime((void (*)())ptr, FrCall::Light);
 				if (regalloc.IsAllocf(op.rd))
 					Fmov(regalloc.MapVRegister(op.rd, 0), w0);
 				else
 					Str(w0, sh4_context_mem_operand(op.rd._reg));
 
 				Mov(w0, addr + 4);
-				GenCallRuntime((void (*)())ptr);
+				GenCallRuntime((void (*)())ptr, FrCall::Light);
 				if (regalloc.IsAllocf(op.rd))
 					Fmov(regalloc.MapVRegister(op.rd, 1), w0);
 				else
@@ -3141,17 +3500,17 @@ private:
 				switch(op.size)
 				{
 				case 1:
-					GenCallRuntime((void (*)())ptr);
+					GenCallRuntime((void (*)())ptr, FrCall::Light);
 					Sxtb(w0, w0);
 					break;
 
 				case 2:
-					GenCallRuntime((void (*)())ptr);
+					GenCallRuntime((void (*)())ptr, FrCall::Light);
 					Sxth(w0, w0);
 					break;
 
 				case 4:
-					GenCallRuntime((void (*)())ptr);
+					GenCallRuntime((void (*)())ptr, FrCall::Light);
 					break;
 
 				default:
@@ -3218,7 +3577,11 @@ private:
 		if (GenWriteMemoryImmediate(op))
 			return;
 
-		GenMemAddr(op, &w0);
+		// The guarded SQ stubs also handle ordinary stores. Only word
+		// and doubleword stores have those stubs. Keep narrower stores
+		// and all non-compact paths on the original w0 convention.
+		const bool direct = pinInt && optimise && addrspace::virtmemEnabled() && op.size >= 4;
+		const Register address = GenMemAddr(op, direct ? nullptr : &w0).X();
 		genMmuLookup(op, 1);
 
 #ifdef FLYCAST_A35_FIGHT_JIT
@@ -3227,25 +3590,32 @@ private:
 		{
 			const VRegister low = regalloc.MapVRegister(op.rs2, 0);
 			Ins(low.V2S(), 1, regalloc.MapVRegister(op.rs2, 1).V2S(), 0);
-			GenWriteMemoryFast(op, opid, low.D());
+			GenWriteMemoryFast(op, opid, address, low.D());
 			return;
 		}
 #endif
 #ifdef FLYCAST_A35_FIGHT_JIT
-		// Store straight from the allocated register. The fault rewrite
-		// moves it to w1 before calling the slow handler.
-		if (useAuditJit(SimpleCodegen) && usesCycleRegister() && optimise && addrspace::virtmemEnabled()
-				&& op.size <= 4 && regalloc.IsAllocg(op.rs2))
+		// Keep the value in its allocated register. The compact rewriter
+		// recovers Rt from the store and prepares the ABI args on demand.
+		if (usesCycleRegister() && optimise && addrspace::virtmemEnabled() && op.size <= 4)
 		{
-			GenWriteMemoryFast(op, opid, NoVReg, regalloc.MapRegister(op.rs2));
-			return;
+			if (regalloc.IsAllocg(op.rs2))
+			{
+				GenWriteMemoryFast(op, opid, address, NoVReg, regalloc.MapRegister(op.rs2));
+				return;
+			}
+			if (op.size == 4 && regalloc.IsAllocf(op.rs2))
+			{
+				GenWriteMemoryFast(op, opid, address, regalloc.MapVRegister(op.rs2));
+				return;
+			}
 		}
 #endif
 		if (op.size != 8)
 			shil_param_to_host_reg(op.rs2, w1);
 		else
 			shil_param_to_host_reg(op.rs2, x1);
-		if (optimise && GenWriteMemoryFast(op, opid))
+		if (optimise && GenWriteMemoryFast(op, opid, address))
 			return;
 
 		GenWriteMemorySlow(op.size);
@@ -3322,12 +3692,12 @@ private:
 			if (op.size == 8)
 			{
 				// Need to call the handler twice
-				GenCallRuntime((void (*)())ptr);
+				GenCallRuntime((void (*)())ptr, FrCall::Light);
 
 				Mov(w0, addr + 4);
 				shil_param_to_host_reg(op.rs2, x1);
 				Lsr(x1, x1, 32);
-				GenCallRuntime((void (*)())ptr);
+				GenCallRuntime((void (*)())ptr, FrCall::Light);
 			}
 			else
 			{
@@ -3335,14 +3705,15 @@ private:
 					Uxtb(w1, w1);
 				else if (op.size == 2)
 					Uxth(w1, w1);
-				GenCallRuntime((void (*)())ptr);
+				GenCallRuntime((void (*)())ptr, FrCall::Light);
 			}
 		}
 
 		return true;
 	}
 
-	bool GenWriteMemoryFast(const shil_opcode& op, size_t opid, const VRegister& floatValue = NoVReg,
+	bool GenWriteMemoryFast(const shil_opcode& op, size_t opid, const Register& guestAddress,
+			const VRegister& floatValue = NoVReg,
 			const Register& value = w1)
 	{
 		// Direct memory access. Need to handle SIGSEGV and rewrite block as needed. See rewrite()
@@ -3351,7 +3722,7 @@ private:
 
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
-		const auto address = GenFastMemoryAddress(x7);
+		const auto address = GenFastMemoryAddress(x7, guestAddress);
 
 		switch(op.size)
 		{
@@ -3364,7 +3735,10 @@ private:
 			break;
 
 		case 4:
-			Str(value, address);
+			if (floatValue.IsValid())
+				Str(floatValue, address);
+			else
+				Str(value, address);
 			break;
 
 		case 8:
@@ -3418,31 +3792,31 @@ private:
 			u8* ptr = GetMemPtr(block->addr, sz);
 			if (ptr != NULL)
 			{
-				Ldr(x9, reinterpret_cast<uintptr_t>(ptr));
+				Ldr(x1, reinterpret_cast<uintptr_t>(ptr));
 
 				while (sz > 0)
 				{
 					if (sz >= 8)
 					{
-						Ldr(x10, MemOperand(x9, 8, PostIndex));
-						Ldr(x11, *(u64*)ptr);
-						Cmp(x10, x11);
+						Ldr(x2, MemOperand(x1, 8, PostIndex));
+						Ldr(x3, *(u64*)ptr);
+						Cmp(x2, x3);
 						sz -= 8;
 						ptr += 8;
 					}
 					else if (sz >= 4)
 					{
-						Ldr(w10, MemOperand(x9, 4, PostIndex));
-						Ldr(w11, *(u32*)ptr);
-						Cmp(w10, w11);
+						Ldr(w2, MemOperand(x1, 4, PostIndex));
+						Ldr(w3, *(u32*)ptr);
+						Cmp(w2, w3);
 						sz -= 4;
 						ptr += 4;
 					}
 					else
 					{
-						Ldrh(w10, MemOperand(x9, 2, PostIndex));
-						Mov(w11, *(u16*)ptr);
-						Cmp(w10, w11);
+						Ldrh(w2, MemOperand(x1, 2, PostIndex));
+						Mov(w3, *(u16*)ptr);
+						Cmp(w2, w3);
 						sz -= 2;
 						ptr += 2;
 					}
@@ -3487,8 +3861,8 @@ private:
 					Ldr(reg.W(), sh4_context_mem_operand(param._reg));
 				if (param.is_r64f())
 				{
-					Fmov(w15, regalloc.MapVRegister(param, 1));
-					Bfm(reg, x15, 32, 31);
+					Fmov(w7, regalloc.MapVRegister(param, 1));
+					Bfm(reg, x7, 32, 31);
 				}
 			}
 			else
@@ -3570,6 +3944,11 @@ public:
 		INFO_LOG(DYNAREC, "Initializing the ARM64 dynarec");
 		this->sh4ctx = &sh4ctx;
 		this->codeBuffer = &codeBuffer;
+#ifdef FLYCAST_A35_FIGHT_JIT
+		// The dispatch table needs this address at reset, before the
+		// game ID is known. GenMainloop always puts the miss stub second.
+		rdv_SetFailedToFindBlockHandler((void (*)())CC_RW2RX((u8 *)codeBuffer.getBase() + kInstructionSize));
+#endif
 	}
 
 	void reset() override
@@ -3583,8 +3962,12 @@ public:
 			sh4ctx->CpuRunning = 0;
 			restarting = true;
 		}
+#ifndef FLYCAST_A35_FIGHT_JIT
 		else
 			generate_mainloop();
+#endif
+		// On A35, select the FR convention at first entry or precompile.
+		// This also lets bm_ResetCache unlink old blocks using the old stubs.
 	}
 
 	void mainloop(void* v_cntx) override
@@ -3611,6 +3994,7 @@ public:
 		compiler = new Arm64Assembler(*sh4ctx, *codeBuffer);
 
 #ifdef FLYCAST_A35_FIGHT_JIT
+		verify(cacheFullMmu == mmu_enabled());
 		if (!compiler->compileGeometryRegion(static_cast<DynaRBI *>(block), smc_checks, optimise))
 #endif
 			compiler->compileBlock(block, smc_checks, optimise);
@@ -3674,7 +4058,7 @@ public:
 		const u32 masked = *code_ptr & 0xFFE0EC00;
 		bool fastStore = masked == 0x38206800 || masked == 0x78206800 || masked == 0xB8206800 || masked == 0xF8206800;
 #ifdef FLYCAST_A35_FIGHT_JIT
-		fastStore = fastStore || masked == 0xFC206800;
+		fastStore = fastStore || masked == 0xBC206800 || masked == 0xFC206800;
 #endif
 		if (!fastStore)
 			return false;
@@ -3741,13 +4125,13 @@ public:
 			}
 		}
 		const bool floatLoad = masked == 0xBC606800 || masked == 0xFC606800;
-		const bool floatStore = masked == 0xFC206800;
+		const bool floatStore = masked == 0xBC206800 || masked == 0xFC206800;
 #ifdef FLYCAST_A35_FIGHT_JIT
 		if (floatLoad || floatStore)
 		{
 			found = true;
 			is_read = floatLoad;
-			size = masked == 0xBC606800 ? 4 : 8;
+			size = (masked == 0xBC606800 || masked == 0xBC206800) ? 4 : 8;
 		}
 #endif
 		verify(found);
@@ -3768,7 +4152,7 @@ public:
 #ifdef FLYCAST_A35
 		if (compact)
 		{
-			const unsigned addressRegister = is_read ? reinterpret_cast<const Instruction *>(code_rewrite)->GetRn() : 0;
+			const unsigned addressRegister = reinterpret_cast<const Instruction *>(code_rewrite)->GetRn();
 			const unsigned resultRegister = reinterpret_cast<const Instruction *>(code_ptr)->GetRt();
 			assembler->RewriteCompactMemoryAccess(is_read, size, storeQueue, addressRegister, resultRegister, floatLoad || floatStore);
 		}

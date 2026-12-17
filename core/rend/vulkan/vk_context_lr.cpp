@@ -401,8 +401,16 @@ bool VulkanContext::init(retro_hw_render_interface_vulkan *retro_render_if)
 	return true;
 }
 
-void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio)
+void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+		float uMax, float vMax)
 {
+	if (uMax < 1.f || vMax < 1.f)
+	{
+		static bool logged;
+		if (!logged)
+			WARN_LOG(RENDERER, "Cropped game pass (%.3f x %.3f) shown whole: Mali dynamic resolution is for the app", uMax, vMax);
+		logged = true;
+	}
 	if (image == vk::Image())
 		return;
 	float shiftX, shiftY;

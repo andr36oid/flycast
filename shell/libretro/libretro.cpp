@@ -43,18 +43,22 @@
 #endif
 #ifdef HAVE_VULKAN
 #include "rend/vulkan/vulkan_context.h"
+#include "rend/vulkan/uploadworker.h"
 #include <libretro_vulkan.h>
 #endif
 #ifdef HAVE_D3D11
 #include <libretro_d3d.h>
 #include "rend/dx11/dx11context_lr.h"
 #endif
+#include "hw/aica/aica_if.h"
 #include "emulator.h"
 #include "hw/gdrom/gdromv3.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
 #include "keyboard_map.h"
 #include "hw/maple/maple_cfg.h"
+#include "hw/naomi/systemsp.h"
+#include "hw/pvr/elan.h"
 #include "hw/maple/maple_if.h"
 #include "hw/pvr/pvr_regs.h"
 #include "hw/pvr/Renderer_if.h"
@@ -441,6 +445,8 @@ void retro_deinit()
 	emu.term();
 #endif
 	libretro_supports_bitmasks = false;
+	led_state_cb = NULL;
+	memset(retro_led_state, 0, sizeof(retro_led_state));
 	categoriesSupported = false;
 	platformIsDreamcast = true;
 	platformIsArcade = false;
@@ -760,15 +766,18 @@ bool setAVInfo(retro_system_av_info& avinfo)
 	return true;
 }
 
-bool retro_refresh_av_info(double fps)
+void retro_setfps(double fps)
+{
+	if (fps > 0 && fps < 100)
+		fps_spg = fps;
+}
+
+static bool retro_refresh_av_info()
 {
 	retro_system_av_info avinfo;
 
 	if (first_run || game_data.empty())
 		return false;
-
-	if (fps > 0 && fps < 100)
-		fps_spg = fps;
 
 	if (setAVInfo(avinfo))
 	{
@@ -801,7 +810,7 @@ void retro_resize_renderer(int w, int h, float aspectRatio)
 	else
 	{
 		// Check if timing change is needed instead
-		if (retro_refresh_av_info(0))
+		if (retro_refresh_av_info())
 			return;
 
 		retro_game_geometry geometry;
@@ -1335,7 +1344,11 @@ void retro_run()
 		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
 	}
 
+#ifdef NO_REND
+	video_cb(nullptr, framebufferWidth, framebufferHeight, 0);
+#else
 	video_cb(is_dupe ? 0 : RETRO_HW_FRAME_BUFFER_VALID, framebufferWidth, framebufferHeight, 0);
+#endif
 
 	if (!config::ThreadedRendering || config::LimitFPS)
 		retro_audio_upload();
@@ -2239,11 +2252,37 @@ bool retro_load_game(const struct retro_game_info *game)
 		log_cb(RETRO_LOG_DEBUG, "Rumble interface supported!\n");
 
 	const char *dir = NULL;
+	// The fallback must survive overwriting game_dir below.
+	const std::string contentDir = game_dir;
 	if (!(environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir))
-		dir = game_dir;
+		dir = contentDir.c_str();
 
 	snprintf(game_dir, sizeof(game_dir), "%s%cdc%c", dir, slash, slash);
 	snprintf(game_dir_no_slash, sizeof(game_dir_no_slash), "%s%cdc", dir, slash);
+	naomiRomCacheDir = std::string(game_dir) + "rom-cache" + slash;
+#ifdef __ANDROID__
+	{
+		// The system dir is on sdcardfs there, which has no fallocate (the cache needs it): use the frontend
+		// app's own cache dir. The core runs in the app's process, so its package name is the process name.
+		char cmdline[256] = {};
+		if (FILE *f = fopen("/proc/self/cmdline", "rb"))
+		{
+			size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, f);
+			(void)n;
+			fclose(f);
+		}
+		std::string pkg = cmdline;
+		size_t colon = pkg.find(':');
+		if (colon != std::string::npos)
+			pkg.resize(colon);
+		if (!pkg.empty() && pkg.find('/') == std::string::npos && pkg.find('.') != std::string::npos)
+		{
+			std::string cache = "/data/data/" + pkg + "/cache/";
+			if (file_exists(cache) || make_directory(cache))
+				naomiRomCacheDir = cache + "flycast-naomi-rom/";
+		}
+	}
+#endif
 
 	// Per-content VMU additions START
 	// > Get save directory
@@ -2345,6 +2384,12 @@ bool retro_load_game(const struct retro_game_info *game)
 		}
 	}
 
+#ifdef NO_REND
+	// host test build (FLYCAST_LR_NOREND): no graphics API, frames are not drawn
+	bool foundRenderApi = true;
+	if (false)
+	{
+#endif
 	u32 preferred;
 	if (!environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred))
 		preferred = RETRO_HW_CONTEXT_DUMMY;
@@ -2382,6 +2427,9 @@ bool retro_load_game(const struct retro_game_info *game)
 			foundRenderApi = set_opengl_hw_render(RETRO_HW_CONTEXT_OPENGL);
 #endif
 	}
+#ifdef NO_REND
+	}
+#endif
 
 	if (!foundRenderApi)
 		return false;
@@ -2409,6 +2457,29 @@ bool retro_load_game(const struct retro_game_info *game)
 	}
 
 	config::ScreenStretching = 100;
+#ifdef NO_REND
+	// host tests: the SH4 interpreter instead of the dynarec, to tell their results apart
+	if (getenv("FLYCAST_LR_INTERPRETER") != nullptr)
+		config::DynarecEnabled.override(false);
+#ifdef FLYCAST_A35_FIGHT_JIT
+	// host tests: FLYCAST_LR_SH4_OFF=DynamicLink,PairedFloatLoad,BranchState turns those JIT options off
+	if (const char *off = getenv("FLYCAST_LR_SH4_OFF"))
+	{
+		const std::string list = off;
+		if (list.find("DynamicLink") != std::string::npos)
+			config::Sh4DynamicLink.override(false);
+		if (list.find("PairedFloatLoad") != std::string::npos)
+			config::Sh4PairedFloatLoad.override(false);
+		if (list.find("BranchState") != std::string::npos)
+			config::Sh4BranchState.override(false);
+	}
+#endif
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	// host tests: the sound worker's policy (aica.Worker: 0 off, 1 every game, 2 auto; -1, the old default, counts as 2)
+	if (const char *worker = getenv("FLYCAST_LR_AICA_WORKER"))
+		config::AicaWorker.override(atoi(worker));
+#endif
+#endif
 	if (!loadGame())
 		return false;
 
@@ -2418,6 +2489,9 @@ bool retro_load_game(const struct retro_game_info *game)
 	config::Rotate90 = false;	// actual framebuffer rotation is done by frontend
 
 	setRotation();
+#ifdef NO_REND
+	rend_init_renderer();
+#endif
 
 	haveCardReader = card_reader::readerAvailable();
 	dreampotato::update();
@@ -2434,11 +2508,27 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
 	return false;
 }
 
+#if defined(NO_REND) && FEAT_AREC != DYNAREC_NONE
+namespace aica::arm { void dumpForTests(const char *dir); }
+#endif
 void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Flycast unloading game");
+#if defined(NO_REND) && defined(FLYCAST_A35_AICA_BATCHED)
+	// host tests: how many samples the sound worker made
+	aica::logSyncPoints();
+#endif
+#if defined(NO_REND) && FEAT_AREC != DYNAREC_NONE
+	// host tests: the ARM7's sound RAM and block table for instruction profiles
+	if (const char *dir = getenv("FLYCAST_LR_DUMP_ARM7"))
+		aica::arm::dumpForTests(dir);
+#endif
 	emu.unloadGame();
 	dreampotato::term();
+#ifdef HAVE_VULKAN
+	// A frontend can unload the core without calling context_destroy.
+	deadcast::upload::stop();
+#endif
 	game_data.clear();
 	disk_paths.clear();
 	disk_labels.clear();
@@ -2464,22 +2554,16 @@ size_t retro_get_memory_size(unsigned type)
 size_t retro_serialize_size()
 {
 	DEBUG_LOG(SAVESTATE, "retro_serialize_size");
-	std::lock_guard<std::mutex> lock(mtx_serialization);
-
-	if (!first_run)
-		try {
-			emu.stop();
-		} catch (const FlycastException& e) {
-			ERROR_LOG(COMMON, "%s", e.what());
-			return 0;
-		}
-
-	Serializer ser;
-	dc_serialize(ser);
-	if (!first_run)
-		emu.start();
-
-	return ser.size();
+	// A frontend may size its buffer once, but a state grows and shrinks with the
+	// devices plugged in and the frames being drawn. Report the memory regions plus
+	// the allowance GGPO makes for everything else, Naomi's for System SP too.
+	size_t size = settings.platform.ram_size + settings.platform.vram_size
+			+ settings.platform.aram_size;
+	if (settings.platform.isNaomi2())
+		size += elan::ERAM_SIZE;
+	if (settings.platform.isSystemSP() && systemsp::SystemSpCart::Instance != nullptr)
+		size += systemsp::SystemSpCart::Instance->getSerializedMediaSize();
+	return size + (settings.platform.isNaomi() || settings.platform.isSystemSP() ? 20_MB : 10_MB);
 }
 
 bool retro_serialize(void *data, size_t size)
@@ -2524,7 +2608,11 @@ bool retro_unserialize(const void * data, size_t size)
 
 	try {
 		Deserializer deser(data, size);
-		emu.loadstate(deser);
+		// Avoid compiling the list on every run-ahead or rollback frame.
+		int context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+		if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context))
+			context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+		emu.loadstate(deser, context == RETRO_SAVESTATE_CONTEXT_NORMAL);
 	    retro_audio_flush_buffer();
 		if (!first_run)
 			emu.start();
@@ -2658,13 +2746,60 @@ void retro_set_controller_port_device(unsigned in_port, unsigned device)
 	}
 }
 
+// Whether the Dreamcast's plugged devices are already the ones the settings ask for (what createDreamcastDevices
+// in maple_cfg.cpp would plug). A state loaded before the first frame brings its own devices; unplugging them to
+// plug the same again makes games stop with "controller removed" (Dead or Alive 2, Metropolis Street Racer,
+// Donald Duck, GigaWing 2).
+static bool dreamcastDevicesMatchSettings()
+{
+	if (!settings.platform.isConsole())
+		return false;
+	const auto typeAt = [](int bus, int slot) {
+		return MapleDevices[bus][slot] != nullptr ? MapleDevices[bus][slot]->get_device_type() : MDT_None;
+	};
+	for (int bus = 0; bus < MAPLE_PORTS; bus++)
+	{
+		const MapleDeviceType main = config::MapleMainDevices[bus];
+		if (typeAt(bus, 5) != main)
+			return false;
+		int expansions = 0;
+		switch (main)
+		{
+		case MDT_SegaController:
+		case MDT_SegaControllerXL:
+			expansions = 2;
+			break;
+		case MDT_LightGun:
+		case MDT_TwinStick:
+		case MDT_AsciiStick:
+		case MDT_RacingController:
+			expansions = 1;
+			break;
+		case MDT_None:
+			break;
+		default:
+			return false;	// other devices: plug them again as before
+		}
+		for (int slot = 0; slot < 2; slot++)
+		{
+			const MapleDeviceType wanted = slot < expansions ? (MapleDeviceType)config::MapleExpansionDevices[bus][slot] : MDT_None;
+			if (typeAt(bus, slot) != wanted)
+				return false;
+		}
+		for (int slot = 2; slot < 5; slot++)
+			if (typeAt(bus, slot) != MDT_None)
+				return false;
+	}
+	return true;
+}
+
 static void refresh_devices(bool first_startup)
 {
    devices_need_refresh = false;
 
    if (!first_startup)
    {
-      if (settings.platform.isConsole())
+      if (settings.platform.isConsole() && !dreamcastDevicesMatchSettings())
          maple_ReconnectDevices();
 
       if (rumble.set_rumble_state)
@@ -2888,7 +3023,7 @@ static void updateLightgunCoordinates(u32 port)
 	lightgun_params[port].y = mo_y_abs[port];
 }
 
-void updateLightgunCoordinatesFromAnalogStick(int port)
+static void updateLightgunCoordinatesFromAnalogStick(int port)
 {
 	int x = input_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
 	mo_x_abs[port] = 320 + x * 320 / 32767;
@@ -3874,7 +4009,7 @@ static bool read_m3u(const char *file)
 		log_cb(RETRO_LOG_ERROR, "Could not read file\n");
 		return false;
 	}
-
+	unsigned disk_index = 0;
 	while (filestream_gets(f, line, sizeof(line)) && disk_index <= disk_paths.size())
 	{
 		if (line[0] == '#')

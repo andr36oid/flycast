@@ -152,10 +152,11 @@ private:
 
 	void SingleBranchTargetPass()
 	{
-		if (block->read_only)
+		if (block->read_only && bm_CanSkipBranch(*block))
 		{
-			bool updateCycles = !skipSingleBranchTarget(block->BranchBlock, true);
-			skipSingleBranchTarget(block->NextBlock, updateCycles);
+			const bool branch = skipSingleBranchTarget(block->BranchBlock, true);
+			const bool next = skipSingleBranchTarget(block->NextBlock, !branch);
+			block->skippedBranch = branch || next;
 		}
 	}
 

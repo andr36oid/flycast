@@ -77,6 +77,7 @@ public:
 protected:
 	u8* RomPtr;
 	u32 RomSize;
+	bool romMapped = false;	// RomPtr is a mapping of the ROM cache file (naomi_cart.cpp RomCache)
 };
 
 class NaomiCartridge : public Cartridge
@@ -134,6 +135,9 @@ class NaomiCartException : public FlycastException
 public:
 	NaomiCartException(const std::string& reason) : FlycastException(reason) {}
 };
+
+// Where the unpacked cartridge ROMs are cached (empty: the data dir). Set by the frontend.
+extern std::string naomiRomCacheDir;
 
 void naomi_cart_LoadRom(const std::string& path, const std::string& fileName, LoadProgress *progress);
 void naomi_cart_Close();

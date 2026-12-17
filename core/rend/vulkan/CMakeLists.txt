@@ -28,6 +28,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         shaders.h
         texture.cpp
         texture.h
+        uploadworker.cpp
+        uploadworker.h
         utils.h
         vmallocator.cpp
         vmallocator.h

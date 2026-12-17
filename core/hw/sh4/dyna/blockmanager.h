@@ -5,6 +5,7 @@
 #include "shil.h"
 #include "stdclass.h"
 
+#include <functional>
 #include <memory>
 
 typedef void (*DynarecCodeEntryPtr)();
@@ -48,6 +49,7 @@ struct RuntimeBlockInfo
 	bool read_only;
 	// The conditional branch that ends the block targets the block's own start
 	bool self_loop;
+	bool skippedBranch = false;	// timing depends on the code pages still being unwritten
 	// RAM read at compile time outside the block's own code (folded constants, skipped branches):
 	// offset and size. With config::KeepCodeProtected a write there throws the block away too.
 	std::vector<std::pair<u32, u32>> constReads;
@@ -81,7 +83,10 @@ RuntimeBlockInfoPtr bm_GetBlock(void* dynarec_code);
 RuntimeBlockInfoPtr bm_GetStaleBlock(void* dynarec_code);
 RuntimeBlockInfoPtr DYNACALL bm_GetBlock(u32 addr);
 
-void bm_AddBlock(RuntimeBlockInfo* blk);
+void bm_ForEachBlock(const std::function<void(const RuntimeBlockInfo&)>& fn);
+bool bm_HasPreparedBlock(u32 paddr);
+DynarecCodeEntryPtr bm_ActivateBlock(u32 vaddr);
+void bm_AddBlock(RuntimeBlockInfo* blk, bool prepare = false);
 void bm_DiscardBlock(RuntimeBlockInfo* block);
 void bm_Reset();
 void bm_ResetCache();
@@ -104,8 +109,13 @@ static inline bool bm_IsRamPageProtected(u32 addr)
 bool bm_RamWriteAccess(void *p);
 void bm_RamWriteAccess(u32 addr);
 // config::KeepCodeProtected (from Deadcast): pages of code stay protected after a write, and only the
-// blocks whose code (or folded constants) changed are thrown away. Latched at each cache reset.
+// blocks with changed bytes or obsolete branch timing are discarded. Latched at each cache reset.
 bool bm_KeepCodeProtected();
+bool bm_CanSkipBranch(const RuntimeBlockInfo& block);
+#ifdef NO_REND
+void bm_NoteStoreRewrite();
+void bm_ReportProtection();
+#endif
 // whether a store faulting at p on protected code should be moved to its slow path for good
 bool bm_StoreToSlowPath(void *p);
 // a store past the protection of a page of code (addrspace::writet): written through an unlocked

@@ -57,6 +57,30 @@ static u32 passTurns(u32 turn, u32 maxTurns, Holds holds)
 			}
 			continue;
 		}
+		// With short turns, every refill leaves a positive balance. Each
+		// slice then consumes just enough whole turns to go strictly
+		// negative. Combine refills only while the scheduler stays >= 0.
+		// The first negative scheduler count still goes through tick above.
+		if (turn < SH4_TIMESLICE && ctx.sh4_sched_next >= SH4_TIMESLICE)
+		{
+			const u32 advance = (ctx.sh4_sched_next / SH4_TIMESLICE) * SH4_TIMESLICE;
+			const u32 available = ctx.cycle_counter + advance;
+			// A turn or time cap could stop us before the last refill.
+			// Fall back to the per-slice path near either limit.
+			if (available < SH4_MAIN_CLOCK / 100 - cycles)
+			{
+				const u32 turns = available / turn + 1;
+				if (turns <= maxTurns - done)
+				{
+					const u32 spent = turns * turn;
+					done += turns;
+					cycles += spent;
+					ctx.cycle_counter = (int)available - (int)spent;
+					ctx.sh4_sched_next -= advance;
+					continue;
+				}
+			}
+		}
 		u32 turns = std::min<u32>(maxTurns - done, ctx.cycle_counter / turn + 1);
 		done += turns;
 		cycles += turns * turn;

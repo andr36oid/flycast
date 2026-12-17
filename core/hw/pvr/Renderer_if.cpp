@@ -333,7 +333,7 @@ private:
 		if (renderer->Present())
 		{
 			presented = true;
-			if (!config::ThreadedRendering && !ggpo::active())
+			if (!config::ThreadedRendering && !config::VblankPacing && !ggpo::active())
 				emu.getSh4Executor()->Stop();
 #ifdef LIBRETRO
 			retro_rend_present();
@@ -395,10 +395,7 @@ public:
 			{
 				// force 60/50 FPS now
 				lastInterval = 1;
-				if (config::NewSwapIntervalDetector)
-					currentInterval = 1;
-				else
-					stability = std::max(stability, 10);
+				currentInterval = 1;
 				return;
 			}
 		}
@@ -406,66 +403,44 @@ public:
 			rendersFullSpeed = 0;
 		}
 
-		const float refreshRate = SPG_CONTROL.isPAL() ? 20_sh4ms : 16667_sh4us;
-		int interval = std::round(avgRenderInterval / refreshRate);
-		float frac = std::abs(avgRenderInterval / refreshRate - interval);
+		const float vblankPerRender = avgRenderInterval / (SPG_CONTROL.isPAL() ? 20_sh4ms : 16667_sh4us);
+		int interval = std::round(vblankPerRender);
+		float frac = std::abs(vblankPerRender - interval);
 
-		if (config::NewSwapIntervalDetector)
+		if ((interval == 2 && frac <= .05f)
+				|| (interval == 1 && frac <= .2f))
 		{
-			if ((interval == 2 && frac <= .05f) || (interval == 1 && frac <= .2f))
+			if (lastInterval == (int)interval)
 			{
-				if (lastInterval == interval)
-				{
-					if (++stability >= 10)
-						currentInterval = interval;
-					unstable = 0;
-				}
-				else
-				{
-					lastInterval = interval;
-					stability = 0;
-					++unstable;
-				}
+				if (++stable >= 10)
+					currentInterval = std::min(lastInterval, 2);
+				unstable = 0;
 			}
 			else
 			{
-				stability = 0;
-				++unstable;
-			}
-			if (unstable >= 30 && avgRenderInterval < 2.f * refreshRate)
-				currentInterval = 1;
-			return;
-		}
-
-		if (frac <= .05f || (interval == 1 && frac <= .2f))
-		{
-			if (lastInterval == (int)interval) {
-				stability++;
-			}
-			else {
-				stability = 0;
+				stable = 0;
 				lastInterval = interval;
+				unstable++;
 			}
 		}
 		else {
-			stability = 0;
+			stable = 0;
+			unstable++;
 		}
+		if (unstable >= 30 && vblankPerRender < 2.f)
+			// Force swap interval to 1 if the frame rate is off over 30 frames
+			// Helps with games that render slightly above 30 FPS (ECCO 33 FPS, Armada ~40 FPS)
+			currentInterval = 1;
 	}
 
-	int swapInterval() const
-	{
-		if (config::NewSwapIntervalDetector)
-			return currentInterval;
-		if (stability < 10)
-			return -1;
-		else
-			return std::min(lastInterval, 2);
+	int swapInterval() const {
+		return currentInterval;
 	}
 
 	void reset()
 	{
 		lastInterval = 1;
-		stability = 0;
+		stable = 0;
 		unstable = 0;
 		currentInterval = 1;
 
@@ -481,12 +456,10 @@ private:
 		SwapIntervalDetector *self = (SwapIntervalDetector *)arg;
 		self->lastRender = 0;
 		self->lastInterval = 1;
-		if (config::NewSwapIntervalDetector)
-			self->reset();
 	}
 
 	int lastInterval;
-	int stability;
+	int stable;
 	int unstable;
 	int currentInterval;
 

@@ -318,6 +318,7 @@ case num : {\
 					//If SZ64  && 32 bytes
 #define IS_FIST_HALF (poly_size != SZ32 && data == data_end - SZ32)
 
+next_strip:
 		if (IS_FIST_HALF)
 			goto fist_half;
 
@@ -343,10 +344,15 @@ case num : {\
 		return data;
 
 strip_end:
-		TaCmd=ta_main;
-		if (data->pcw.EndOfStrip)
-			EndPolyStrip();
-		return data+poly_size;
+		TaCmd = ta_main;
+		EndPolyStrip();
+		data += poly_size;
+		// With no intervening header, ta_main would call this same decoder
+		// again. Leave possible Naomi 2 commands (bit 27) to ta_main.
+		if (data < data_end && data->pcw.ParaType == ParamType_Vertex_Parameter
+				&& (data->pcw.full & 0x08000000) == 0)
+			goto next_strip;
+		return data;
 	}
 
 	static void TACALL AppendPolyParam2Full(void* vpp)
@@ -725,34 +731,49 @@ private:
 		//Alpha doesn't get intensity
 		//Intensity is clamped before the mul, as well as on face color to work the same as the hardware. [Fixes red dog]
 
-	#define vert_face_base_color(baseint) \
-		{ u32 satint = float_to_satu8(vtx->baseint); \
-		cv->col[Red] = FaceBaseColor[Red] * satint / 256;  \
-		cv->col[Green] = FaceBaseColor[Green] * satint / 256;  \
-		cv->col[Blue] = FaceBaseColor[Blue] * satint / 256;  \
-		cv->col[Alpha] = FaceBaseColor[Alpha]; }
+	// Convert between an in-memory color and a word with alpha in bits 31..24.
+	static u32 colorWord(u32 color)
+	{
+		static_assert(Alpha == 3 && Green == 1);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+		return __builtin_bswap32(color);
+#else
+		return color;
+#endif
+	}
 
-	#define vert_face_offs_color(offsint) \
-		{ u32 satint = float_to_satu8(vtx->offsint); \
-		cv->spc[Red] = FaceOffsColor[Red] * satint / 256;  \
-		cv->spc[Green] = FaceOffsColor[Green] * satint / 256;  \
-		cv->spc[Blue] = FaceOffsColor[Blue] * satint / 256;  \
-		cv->spc[Alpha] = FaceOffsColor[Alpha]; }
+	static void storeColor(u8 *out, u32 color)
+	{
+		color = colorWord(color);
+		memcpy(out, &color, sizeof(color));
+	}
 
-	#define vert_face_base_color1(baseint) \
-		{ u32 satint = float_to_satu8(vtx->baseint); \
-		cv->col1[Red] = FaceBaseColor1[Red] * satint / 256;  \
-		cv->col1[Green] = FaceBaseColor1[Green] * satint / 256;  \
-		cv->col1[Blue] = FaceBaseColor1[Blue] * satint / 256;  \
-		cv->col1[Alpha] = FaceBaseColor1[Alpha]; }
+	// The two outer RGB bytes occupy separate 16-bit lanes. Each product
+	// fits in its lane (255 * 255), and its high byte is the /256 result.
+	static void intensityColor(u8 *out, const u8 *face, float intensity)
+	{
+		const u32 scale = float_to_satu8(intensity);
+		u32 color;
+		memcpy(&color, face, sizeof(color));
+		color = colorWord(color);
+		const u32 rb = ((color & 0x00ff00ff) * scale >> 8) & 0x00ff00ff;
+		const u32 g = (((color >> 8) & 0xff) * scale) & 0xff00;
+		storeColor(out, (color & 0xff000000) | rb | g);
+	}
 
-	#define vert_face_offs_color1(offsint) \
-		{ u32 satint = float_to_satu8(vtx->offsint); \
-		cv->spc1[Red] = FaceOffsColor1[Red] * satint / 256;  \
-		cv->spc1[Green] = FaceOffsColor1[Green] * satint / 256;  \
-		cv->spc1[Blue] = FaceOffsColor1[Blue] * satint / 256;  \
-		cv->spc1[Alpha] = FaceOffsColor1[Alpha]; }
-
+	// Decode both packed colors together. RGBA needs a swap of bytes 0
+	// and 2 in each word, BGRA is already in TA order.
+	static void packedColors(Vertex *cv, u32 base, u32 offset)
+	{
+		u64 pair = base | (u64(offset) << 32);
+		if constexpr (Red == 0)
+		{
+			const u64 diff = (pair ^ (pair >> 16)) & 0x000000ff000000ffULL;
+			pair ^= diff | (diff << 16);
+		}
+		storeColor(cv->col, (u32)pair);
+		storeColor(cv->spc, (u32)(pair >> 32));
+	}
 
 	//(Non-Textured, Packed Color)
 	static void AppendPolyVertex0(TA_Vertex0* vtx)
@@ -775,7 +796,7 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_face_base_color(BaseInt);
+		intensityColor(cv->col, FaceBaseColor, vtx->BaseInt);
 	}
 
 	//(Textured, Packed Color)
@@ -783,8 +804,7 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_packed_color(col,BaseCol);
-		vert_packed_color(spc,OffsCol);
+		packedColors(cv, vtx->BaseCol, vtx->OffsCol);
 
 		vert_uv_32(u,v);
 	}
@@ -794,8 +814,7 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_packed_color(col,BaseCol);
-		vert_packed_color(spc,OffsCol);
+		packedColors(cv, vtx->BaseCol, vtx->OffsCol);
 
 		vert_uv_16(u,v);
 	}
@@ -841,8 +860,8 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_face_base_color(BaseInt);
-		vert_face_offs_color(OffsInt);
+		intensityColor(cv->col, FaceBaseColor, vtx->BaseInt);
+		intensityColor(cv->spc, FaceOffsColor, vtx->OffsInt);
 
 		vert_uv_32(u,v);
 	}
@@ -852,8 +871,8 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_face_base_color(BaseInt);
-		vert_face_offs_color(OffsInt);
+		intensityColor(cv->col, FaceBaseColor, vtx->BaseInt);
+		intensityColor(cv->spc, FaceOffsColor, vtx->OffsInt);
 
 		vert_uv_16(u,v);
 
@@ -873,8 +892,8 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_face_base_color(BaseInt0);
-		vert_face_base_color1(BaseInt1);
+		intensityColor(cv->col, FaceBaseColor, vtx->BaseInt0);
+		intensityColor(cv->col1, FaceBaseColor1, vtx->BaseInt1);
 	}
 
 	//(Textured, Packed Color,	with Two Volumes)	
@@ -882,8 +901,7 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_packed_color(col,BaseCol0);
-		vert_packed_color(spc,OffsCol0);
+		packedColors(cv, vtx->BaseCol0, vtx->OffsCol0);
 
 		vert_uv_32(u0,v0);
 	}
@@ -903,8 +921,7 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_packed_color(col,BaseCol0);
-		vert_packed_color(spc,OffsCol0);
+		packedColors(cv, vtx->BaseCol0, vtx->OffsCol0);
 
 		vert_uv_16(u0,v0);
 	}
@@ -924,8 +941,8 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_face_base_color(BaseInt0);
-		vert_face_offs_color(OffsInt0);
+		intensityColor(cv->col, FaceBaseColor, vtx->BaseInt0);
+		intensityColor(cv->spc, FaceOffsColor, vtx->OffsInt0);
 
 		vert_uv_32(u0,v0);
 	}
@@ -934,8 +951,8 @@ private:
 	{
 		vert_res_base;
 
-		vert_face_base_color1(BaseInt1);
-		vert_face_offs_color1(OffsInt1);
+		intensityColor(cv->col1, FaceBaseColor1, vtx->BaseInt1);
+		intensityColor(cv->spc1, FaceOffsColor1, vtx->OffsInt1);
 
 		vert_uv1_32(u1,v1);
 	}
@@ -945,8 +962,8 @@ private:
 	{
 		vert_cvt_base;
 
-		vert_face_base_color(BaseInt0);
-		vert_face_offs_color(OffsInt0);
+		intensityColor(cv->col, FaceBaseColor, vtx->BaseInt0);
+		intensityColor(cv->spc, FaceOffsColor, vtx->OffsInt0);
 
 		vert_uv_16(u0,v0);
 	}
@@ -955,8 +972,8 @@ private:
 	{
 		vert_res_base;
 
-		vert_face_base_color1(BaseInt1);
-		vert_face_offs_color1(OffsInt1);
+		intensityColor(cv->col1, FaceBaseColor1, vtx->BaseInt1);
+		intensityColor(cv->spc1, FaceOffsColor1, vtx->OffsInt1);
 
 		vert_uv1_16(u1, v1);
 	}
@@ -1166,6 +1183,74 @@ private:
 static void getRegionTileClipping(u32& xmin, u32& xmax, u32& ymin, u32& ymax);
 static void getRegionSettings(int passNumber, RenderPass& pass);
 
+// Two upright textured cards can cross on their common centre line.
+// The foreshortened one must be drawn on both sides of the other.
+// Divide it in texture space so each half gets its own normal sort key.
+static void splitCrosses(RenderPass& pass, const RenderPass& previous, rend_context& ctx)
+{
+	auto& polys = ctx.global_param_tr;
+	const u32 end = pass.tr_count;
+	if (config::NativeDepthInterpolation || settings.platform.isNaomi2() || ctx.isRTT
+			|| end != polys.size() || BaseTAParser::CurrentPP != nullptr)
+		return;
+	auto middle = [](const Vertex& a, const Vertex& b) {
+		Vertex v = a;
+		// Screen weight for equal texture-space contributions.
+		const float t = a.z / (a.z + b.z);
+		v.x += t * (b.x - a.x);
+		v.y += t * (b.y - a.y);
+		v.z += t * (b.z - a.z);
+		v.u = (a.u + b.u) * .5f;
+		return v;
+	};
+	auto card = [](const Vertex *v) {
+		for (int k = 0; k < 4; ++k)
+			if (!(v[k].z > 0 && v[k].z <= 1e15f && fabsf(v[k].x) < 1e25f && fabsf(v[k].y) < 1e25f)
+					|| memcmp(v[k].col, v->col, sizeof(v->col)))
+				return false;
+		return v[0].u == v[2].u && v[1].u == v[3].u && v[0].u != v[1].u
+			&& v[0].v == v[1].v && v[2].v == v[3].v && v[0].v != v[2].v;
+	};
+	auto same = [](const Vertex& a, const Vertex& b) {
+		return fabsf(a.x - b.x) < .05f && fabsf(a.y - b.y) < .05f && fabsf(a.z - b.z) < a.z * .0001f;
+	};
+	for (u32 i = previous.tr_count + 1; i < end; i++)
+	{
+		const auto& p = polys[i];
+		const auto& q = polys[i - 1];
+		if (p.count != 4 || q.count != 4 || !p.pcw.Texture || p.pcw.Offset
+				|| p.pcw.Volume || p.isp.ZWriteDis || p.tsp.SrcInstr != 4 || p.tsp.DstInstr != 5
+				|| p.tcw.PixelFmt != Pixel4444 || !p.tcw.VQ_Comp || p.isp.DepthMode != 6
+				|| p.isp.CullMode != q.isp.CullMode || !p.equivalentIgnoreCullingDirection(q))
+			continue;
+		const Vertex *a = &ctx.verts[p.first], *b = &ctx.verts[q.first];
+		if (!card(a) || !card(b))
+			continue;
+		u32 split = i;
+		if (fabsf(a[0].z - a[1].z) < fabsf(b[0].z - b[1].z))
+		{
+			std::swap(a, b);
+			split--;
+		}
+		if (fabsf(a[1].x - a[0].x) < 2 || a[0].z == a[1].z)
+			continue;
+		const Vertex m = middle(a[0], a[1]), n = middle(a[2], a[3]);
+		if (!same(m, middle(b[0], b[1])) || !same(n, middle(b[2], b[3])))
+			continue;
+		const Vertex v[] = { a[0], m, a[2], n, m, a[1], n, a[3] };
+		// Keep the original indices valid for other primitives. Only
+		// the two new strips refer to these appended vertices.
+		polys[split].first = ctx.verts.size();
+		ctx.verts.insert(ctx.verts.end(), v, v + 8);
+		PolyParam other = polys[split];
+		other.first += 4;
+		polys.push_back(other);
+		pass.tr_count++;
+		i++;
+	}
+}
+
+
 static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart)
 {
 	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
@@ -1192,6 +1277,10 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 	pass.sorted_tr_count = previousPass.sorted_tr_count;
 	if (pass.autosort && !perPixel)
 	{
+		// Metropolis Street Racer (US and European revisions).
+		const auto& id = settings.content.gameId;
+		if (id == "MK-51012" || id == "MK-5102250")
+			splitCrosses(pass, previousPass, ctx);
 		if (config::PerStripSorting)
 			sortPolyParams(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
 		else

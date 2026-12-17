@@ -19,6 +19,7 @@
 #include "hw/sh4/modules/mmu.h"
 #include "oslib/virtmem.h"
 #include "cfg/option.h"
+#include <unordered_map>
 
 #if defined(__unix__) && defined(DYNA_OPROF)
 #include <opagent.h>
@@ -40,6 +41,11 @@ bool *unprotected_pages;
 static std::set<RuntimeBlockInfo*> *blocks_per_page;
 
 static bm_Map blkmap;
+// Precompiled blocks get normal code-page invalidation immediately, but stay
+// out of the dispatch table until the first miss for this guest PC.
+static std::unordered_map<u32, RuntimeBlockInfo *> prepared;
+static u32 activated;
+
 // Stats
 u32 protected_blocks;
 u32 unprotected_blocks;
@@ -50,17 +56,59 @@ u32 unprotected_blocks;
 // - A store of translated code that faults on a page of code is moved to its slow path for good
 //   (Sh4Dynarec::rewriteCodeStore); the slow path (addrspace::writet) writes past the protection
 //   through an unlocked mirror of RAM and throws away only the blocks whose bytes it changed
-//   (bm_CodeWrite). A store that changes nothing throws nothing away.
+//   (bm_CodeWrite). The first store also retires timing-sensitive exits.
 // - Any other write (C++ code, DMA) throws the page's blocks away and unlocks it, without marking it
 //   unprotected: the next block compiled there locks it again. A page that does this more than
 //   FaultLimit times in a second goes back to upstream's way until the next cache reset.
 // - A page is unlocked when its last block goes.
 // - A word read into a constant that gets written is data from then on (dataWords).
 static bool keepProtected;
+// Android selects the page size at runtime. Reserve for 4 KiB, the minimum.
+static constexpr size_t MaxCodePages = RAM_SIZE_MAX / 4096;
+// Match upstream branch folding independently of physical protection.
+static bool writtenCodePage[MaxCodePages];
+
+bool bm_CanSkipBranch(const RuntimeBlockInfo& block)
+{
+	if (!keepProtected)
+		return true;
+	return !writtenCodePage[(block.addr & RAM_MASK) / PAGE_SIZE]
+			&& !writtenCodePage[((block.addr + block.sh4_code_size - 1) & RAM_MASK) / PAGE_SIZE];
+}
 u8 *bm_codeLocked;
 static u16 *pageFaults;
 static std::unordered_set<u32> dataWords;
 constexpr u16 FaultLimit = 100;
+
+#ifdef NO_REND
+// Host measurements span cache resets. Count a physical RAM page just
+// once per game, and distinguish page-wide from selective invalidation.
+static struct {
+	bool lost[MaxCodePages];
+	u32 pages;
+	u32 pageDrops;
+	u32 selectiveDrops;
+	u32 rewrites;
+} protectionStats;
+
+void bm_NoteStoreRewrite()
+{
+	++protectionStats.rewrites;
+}
+
+void bm_ReportProtection()
+{
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	const int sound = config::AicaWorker;
+#else
+	const int sound = 0;
+#endif
+	NOTICE_LOG(DYNAREC, "Code protection: option=%d active=%d wait=%d sound=%d pages=%u page_drops=%u selective_drops=%u rewrites=%u",
+			(int)keepProtected, (int)bm_KeepCodeProtected(), (int)config::WaitLoopSkip, sound,
+			protectionStats.pages, protectionStats.pageDrops, protectionStats.selectiveDrops, protectionStats.rewrites);
+	protectionStats = {};
+}
+#endif
 
 bool bm_KeepCodeProtected()
 {
@@ -233,7 +281,38 @@ RuntimeBlockInfoPtr bm_GetStaleBlock(void* dynarec_code)
 	return NULL;
 }
 
-void bm_AddBlock(RuntimeBlockInfo* blk)
+bool bm_HasPreparedBlock(u32 paddr)
+{
+	return prepared.count((paddr >> 1) & FPCB_MASK) != 0;
+}
+
+DynarecCodeEntryPtr bm_ActivateBlock(u32 vaddr)
+{
+	if (prepared.empty())
+		return nullptr;
+	u32 addr = vaddr;
+	if (mmu_enabled() && mmu_instruction_translation(vaddr, addr) != MmuError::NONE)
+		return nullptr;
+	auto it = prepared.find((addr >> 1) & FPCB_MASK);
+	if (it == prepared.end())
+		return nullptr;
+	RuntimeBlockInfo *block = it->second;
+	// First use can occur just after Stop() in a block ending a frame.
+	// Such exits must go back to the main loop, not link to a successor.
+	// Let the normal compiler handle that case and any change of mode.
+	if (!Sh4cntx.CpuRunning || block->addr != addr || block->vaddr != vaddr
+			|| (block->has_fpu_op && (Sh4cntx.sr.FD || block->fpu_cfg.full != Sh4cntx.fpscr.full)))
+	{
+		bm_DiscardBlock(block);
+		return nullptr;
+	}
+	prepared.erase(it);
+	FPCA(addr) = (DynarecCodeEntryPtr)CC_RW2RX(block->code);
+	activated++;
+	return block->code;
+}
+
+void bm_AddBlock(RuntimeBlockInfo* blk, bool prepare)
 {
 	RuntimeBlockInfoPtr block(blk);
 	if (block->temp_block)
@@ -246,7 +325,10 @@ void bm_AddBlock(RuntimeBlockInfo* blk)
 	blkmap[(void*)block->code] = block;
 
 	verify((void*)bm_GetCode(block->addr) == (void*)ngen_FailedToFindBlock);
-	FPCA(block->addr) = (DynarecCodeEntryPtr)CC_RW2RX(block->code);
+	if (prepare)
+		prepared.emplace((block->addr >> 1) & FPCB_MASK, block.get());
+	else
+		FPCA(block->addr) = (DynarecCodeEntryPtr)CC_RW2RX(block->code);
 
 #ifdef DYNA_OPROF
 	if (oprofHandle)
@@ -264,6 +346,13 @@ void bm_AddBlock(RuntimeBlockInfo* blk)
 
 }
 
+void bm_ForEachBlock(const std::function<void(const RuntimeBlockInfo&)>& fn)
+{
+	for (const auto& it : blkmap)
+		if (!bm_HasPreparedBlock(it.second->addr))
+			fn(*it.second);
+}
+
 void bm_DiscardBlock(RuntimeBlockInfo* block)
 {
 	// Remove from block map
@@ -278,8 +367,11 @@ void bm_DiscardBlock(RuntimeBlockInfo* block)
 	block_ptr->Relink();
 
 	// Remove from jump table
-	verify((void*)bm_GetCode(block_ptr->addr) == CC_RW2RX((void*)block_ptr->code));
-	FPCA(block_ptr->addr) = ngen_FailedToFindBlock;
+	if (prepared.erase((block_ptr->addr >> 1) & FPCB_MASK) == 0)
+	{
+		verify((void*)bm_GetCode(block_ptr->addr) == CC_RW2RX((void*)block_ptr->code));
+		FPCA(block_ptr->addr) = ngen_FailedToFindBlock;
+	}
 
 	if (block_ptr->temp_block)
 		all_temp_blocks.erase(block_ptr);
@@ -385,6 +477,10 @@ void bm_ResetCache()
 		del_blocks.push_back(block);
 	}
 
+	if (activated != 0)
+		NOTICE_LOG(DYNAREC, "Used %u precompiled blocks", activated);
+	activated = 0;
+	prepared.clear();
 	blkmap.clear();
 	// blkmap includes temp blocks as well
 	all_temp_blocks.clear();
@@ -394,6 +490,7 @@ void bm_ResetCache()
 
 	memset(unprotected_pages, 0, pageCount);
 	dataWords.clear();
+	memset(writtenCodePage, 0, sizeof(writtenCodePage));
 	if (pageFaults != nullptr)
 		memset(pageFaults, 0, pageCount * sizeof(pageFaults[0]));
 	if (wasKeeping || keepProtected)
@@ -590,14 +687,27 @@ void bm_RamWriteAccess(u32 addr)
 	if (unprotected_pages[addr / PAGE_SIZE])
 		return;
 
+	writtenCodePage[addr / PAGE_SIZE] = true;
 	// config::KeepCodeProtected: the next block compiled there locks the page again, unless the page
 	// keeps being written this way
 	if (!bm_KeepCodeProtected() || ++pageFaults[addr / PAGE_SIZE] > FaultLimit)
+	{
 		unprotected_pages[addr / PAGE_SIZE] = true;
+#ifdef NO_REND
+		if (!protectionStats.lost[addr / PAGE_SIZE])
+		{
+			protectionStats.lost[addr / PAGE_SIZE] = true;
+			++protectionStats.pages;
+		}
+#endif
+	}
 	bm_UnlockPage(addr);
 	std::set<RuntimeBlockInfo*>& block_list = blocks_per_page[addr / PAGE_SIZE];
 	if (!block_list.empty())
 	{
+#ifdef NO_REND
+		protectionStats.pageDrops += block_list.size();
+#endif
 		std::vector<RuntimeBlockInfo*> list_copy;
 		list_copy.insert(list_copy.begin(), block_list.begin(), block_list.end());
 		if (!list_copy.empty())
@@ -621,19 +731,40 @@ bool bm_IsDataWord(u32 offset)
 	return !dataWords.empty() && dataWords.count((offset & RAM_MASK) & ~3u) != 0;
 }
 
+static bool needsExitRefresh(const RuntimeBlockInfo& block)
+{
+#ifdef FLYCAST_A35_FIGHT_JIT
+	// A dynamic link first patched while the CPU is stopped returns to
+	// the main loop. Retaining an earlier fast dispatch can run past
+	// that frame boundary (Capcom vs. SNK 2).
+	if (config::Sh4DynamicLink && BET_GET_CLS(block.BlockType) == BET_CLS_Dynamic)
+		return true;
+#endif
+	// Folding a BRA and delay slot charges cycles even on the other exit.
+	return block.skippedBranch;
+}
+
 void bm_CodeWrite(u32 offset, u32 size, u64 data)
 {
 	offset &= RAM_MASK;
-	if (memcmp(&mem_b[offset], &data, size) == 0)
+	// Match the first write fault even if it writes identical bytes.
+	const u32 first = offset / PAGE_SIZE;
+	const u32 last = (offset + size - 1) / PAGE_SIZE;
+	const bool changed = memcmp(&mem_b[offset], &data, size) != 0;
+	if (changed)
+		// through the RAM's next mirror, which is never locked
+		memcpy(&mem_b[RAM_SIZE + offset], &data, size);
+	else if (writtenCodePage[first] && writtenCodePage[last])
 		return;
-	// through the RAM's next mirror, which is never locked
-	memcpy(&mem_b[RAM_SIZE + offset], &data, size);
-	const auto touched = [&](u32 addr, u32 bytes) { return addr < offset + size && addr + bytes > offset; };
+	const auto touched = [&](u32 addr, u32 bytes) { return changed && addr < offset + size && addr + bytes > offset; };
 	std::vector<RuntimeBlockInfo*> stale;
-	for (u32 page = offset / PAGE_SIZE; page <= (offset + size - 1) / PAGE_SIZE; page++)
+	for (u32 page = first; page <= last; page++)
+	{
+		const bool firstStore = !writtenCodePage[page];
+		writtenCodePage[page] = true;
 		for (RuntimeBlockInfo *block : blocks_per_page[page])
 		{
-			bool hit = touched(block->addr & RAM_MASK, block->sh4_code_size);
+			bool hit = (firstStore && needsExitRefresh(*block)) || touched(block->addr & RAM_MASK, block->sh4_code_size);
 			for (const auto& [addr, bytes] : block->constReads)
 				if (touched(addr, bytes))
 				{
@@ -643,8 +774,14 @@ void bm_CodeWrite(u32 offset, u32 size, u64 data)
 			if (hit && std::find(stale.begin(), stale.end(), block) == stale.end())
 				stale.push_back(block);
 		}
+	}
 	for (RuntimeBlockInfo *block : stale)
+	{
+#ifdef NO_REND
+		++protectionStats.selectiveDrops;
+#endif
 		bm_DiscardBlock(block);
+	}
 }
 
 u32 bm_getRamOffset(void *p)
@@ -662,9 +799,10 @@ u32 bm_getRamOffset(void *p)
 	else
 #endif
 	{
-		if ((u8 *)p < &mem_b[0] || (u8 *)p >= &mem_b[RAM_SIZE])
+		uintptr_t offset = virtmem::untag(p) - virtmem::untag(&mem_b[0]);
+		if (offset >= RAM_SIZE)
 			return -1;
-		return (u32)((u8 *)p - &mem_b[0]);
+		return (u32)offset;
 	}
 }
 

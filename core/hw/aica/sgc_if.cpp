@@ -517,8 +517,6 @@ struct ChannelEx
 		u8 alfo_shft;
 		fp_22_10 plfo_step;
 		int *plfo_scale;
-		LFOType alfoType;
-		LFOType plfoType;
 		void (Lfo::*alfo_calc)();
 		void (Lfo::*plfo_calc)();
 
@@ -529,6 +527,8 @@ struct ChannelEx
 
 		void Step()
 		{
+			// Even Random is a pure function of state. UpdateLFO and
+			// Reset already refresh both outputs when parameters change.
 			counter--;
 			if (counter == 0)
 			{
@@ -536,14 +536,6 @@ struct ChannelEx
 				counter = start_value;
 				(this->*alfo_calc)();
 				(this->*plfo_calc)();
-			}
-			else
-			{
-				// Random a/plfo doesn't depend on freq (LFOF)
-				if (alfoType == LFOType::Random)
-					(this->*alfo_calc)();
-				if (plfoType == LFOType::Random)
-					(this->*plfo_calc)();
 			}
 		}
 		void Reset()
@@ -664,9 +656,13 @@ struct ChannelEx
 		if (attenuation + VolMix.minAtt <= 15 * 16)
 		{
 			const SampleType sample = lowPassFilter(InterpolateSample() << 4);
-			SampleType left = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DLAtt, 255u)], 19);
-			SampleType right = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DRAtt, 255u)], 19);
-			const SampleType dsp = FPMul<s64>(sample, tl_lut[std::min(attenuation + VolMix.DSPAtt, 255u)], 15);
+			// TL, send, pan and envelope are each at most 255. The table
+			// is zero from 255 through the largest possible sum (1020).
+			static_assert(std::size(tl_lut) > 4 * 255);
+			const s32 *gain = tl_lut + attenuation;
+			SampleType left = FPMul<s64>(sample, gain[VolMix.DLAtt], 19);
+			SampleType right = FPMul<s64>(sample, gain[VolMix.DRAtt], 19);
+			const SampleType dsp = FPMul<s64>(sample, gain[VolMix.DSPAtt], 15);
 
 			clip_verify((s16)left == left);
 			clip_verify((s16)right == right);
@@ -690,7 +686,8 @@ struct ChannelEx
 		StepAEG(*this);
 		if (enabled)
 		{
-			StepFEG(*this);
+			if (FEG.active)
+				StepFEG(*this);
 			StepStream(*this);
 			lfo.Step();
 		}
@@ -701,7 +698,7 @@ struct ChannelEx
 		// Channels can disable themselves during Step. Only active channels
 		// contribute to this sample, in ascending hardware channel order.
 		for (u64 remaining = activeChannels; remaining != 0; remaining &= remaining - 1)
-			Chans[Common::LeastSignificantSetBit(remaining)].Step(mixl, mixr);
+			Chans[static_cast<size_t>(Common::LeastSignificantSetBit(remaining))].Step(mixl, mixr);
 	}
 
 	void SetAegState(EGState newstate)
@@ -825,9 +822,7 @@ struct ChannelEx
 	//LFORE,LFOF,PLFOWS,PLFOS,ALFOWS,ALFOS
 	void UpdateLFO(bool derivedState)
 	{
-		lfo.alfoType = (LFOType)ccd->ALFOWS;
-		lfo.plfoType = (LFOType)ccd->PLFOWS;
-		if (lfo.alfoType == LFOType::Random && lfo.plfoType == LFOType::Random)
+		if ((LFOType)ccd->ALFOWS == LFOType::Random && (LFOType)ccd->PLFOWS == LFOType::Random)
 		{
 			// Ignore LFOF if both are random
 			lfo.SetStartValue(1);
@@ -1024,7 +1019,7 @@ ChannelEx::StepFunction ChannelEx::FEG_STEP_LUT[4];
 void (ChannelEx::Lfo::*ChannelEx::Lfo::ALFOWS_CALC[4])();
 void (ChannelEx::Lfo::*ChannelEx::Lfo::PLFOWS_CALC[4])();
 
-static SampleType DecodeADPCM(u32 sample, s32 prev, s32& quant)
+static SampleType DecodeADPCM(u32 sample, s32 prev, s32 quant)
 {
 	s32 sign = 1 - 2 * (sample / 8);
 
@@ -1035,9 +1030,6 @@ static SampleType DecodeADPCM(u32 sample, s32 prev, s32& quant)
 	if (rv > 0x7FFF)
 		rv = 0x7FFF;
 	rv = sign * rv + prev;
-
-	quant = (quant * adpcm_qs[data]) >> 8;
-	quant = std::clamp(quant, 127, 24576);
 
 	return std::clamp(rv, -32768, 32767);
 }
@@ -1084,14 +1076,7 @@ void ChannelEx::StepDecodeSample(u32 CA)
 	case ADPCM:
 	case ADPCM_STREAM:
 		{
-			u8 ad1 = readAicaRam<u8>(SA + (CA >> 1));
-			u8 ad2 = readAicaRam<u8>(SA + (next_addr >> 1));
-
-			ad1 >>= (CA & 1) * 4;
-			ad2 >>= (next_addr & 1) * 4;
-
-			ad1 &= 0xF;
-			ad2 &= 0xF;
+			const u32 ad1 = (readAicaRam<u8>(SA + (CA >> 1)) >> ((CA & 1) * 4)) & 0xF;
 
 			s32 q = adpcm.last_quant;
 			if (CA == loop.LSA)
@@ -1108,7 +1093,10 @@ void ChannelEx::StepDecodeSample(u32 CA)
 					this->s0 = adpcm.loopstart_prev_sample;
 				}
 			}
+			// Only the first nibble advances the decoder. The second
+			// supplies interpolation lookahead, possibly across a loop.
 			s0 = DecodeADPCM(ad1, this->s0, q);
+			q = std::clamp((q * adpcm_qs[ad1 & 7]) >> 8, 127, 24576);
 			adpcm.last_quant = q;
 			if constexpr (Last)
 			{
@@ -1118,6 +1106,7 @@ void ChannelEx::StepDecodeSample(u32 CA)
 					q = adpcm.loopstart_quant;
 					prev = adpcm.loopstart_prev_sample;
 				}
+				const u32 ad2 = (readAicaRam<u8>(SA + (next_addr >> 1)) >> ((next_addr & 1) * 4)) & 0xF;
 				s1 = DecodeADPCM(ad2, prev, q);
 			}
 			else {
@@ -1134,13 +1123,13 @@ void ChannelEx::StepDecodeSample(u32 CA)
 template<PCMSType PCMS, bool LPCTL, bool LPSLNK>
 void ChannelEx::StreamStep()
 {
-	step.full += FPMul(update_rate, lfo.plfo_step.full, 10);
-	fp_22_10 sp = step;
-	step.ip = 0;
+	const u32 phase = step.full + FPMul(update_rate, lfo.plfo_step.full, 10);
+	u32 remaining = phase >> 10;
+	step.full = phase & 1023;
 
-	while (sp.ip > 0)
+	while (remaining != 0)
 	{
-		sp.ip--;
+		--remaining;
 
 		u32 CA = this->CA + 1;
 		const u32 lea = PCMS == ADPCM_STREAM ? loop.alignedLEA : loop.LEA;
@@ -1186,7 +1175,7 @@ void ChannelEx::StreamStep()
 		this->CA = CA;
 
 		//keep adpcm up to date
-		if (sp.ip == 0)
+		if (remaining == 0)
 			StepDecodeSample<PCMS, true>(CA);
 		else
 			StepDecodeSample<PCMS, false>(CA);
@@ -1295,8 +1284,6 @@ void ChannelEx::AegStep()
 template<EGState state>
 void ChannelEx::FegStep()
 {
-	if (!FEG.active)
-		return;
 	u32 delta;
 	u32 target;
 	switch(state)
@@ -1574,8 +1561,11 @@ void AICA_Sample()
 	//Add CDDA / DSP effect(s)
 
 	//CDDA
-	VolumePan(EXTS0L, dsp_out_vol[16].EFSDL, dsp_out_vol[16].EFPAN, mixl, mixr);
-	VolumePan(EXTS0R, dsp_out_vol[17].EFSDL, dsp_out_vol[17].EFPAN, mixl, mixr);
+	if (EXTS0L != 0 || EXTS0R != 0)
+	{
+		VolumePan(EXTS0L, dsp_out_vol[16].EFSDL, dsp_out_vol[16].EFPAN, mixl, mixr);
+		VolumePan(EXTS0R, dsp_out_vol[17].EFSDL, dsp_out_vol[17].EFPAN, mixl, mixr);
+	}
 
 	DSPData->EXTS[0] = EXTS0L;
 	DSPData->EXTS[1] = EXTS0R;

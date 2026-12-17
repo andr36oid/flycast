@@ -20,7 +20,11 @@
 #include <algorithm>
 #include <xxhash.h>
 
+#ifdef HAVE_VULKAN
+thread_local const u8 *vq_codebook;
+#else
 const u8 *vq_codebook;
+#endif
 u32 palette_index;
 u32 palette16_ram[1024];
 u32 palette32_ram[1024];

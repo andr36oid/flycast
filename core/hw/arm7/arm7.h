@@ -4,6 +4,14 @@
 namespace aica::arm
 {
 
+#if defined(FLYCAST_A35) && defined(__linux__) && HOST_CPU == CPU_ARM64 && FEAT_AREC == DYNAREC_JIT \
+		&& FEAT_SHREC == DYNAREC_JIT
+#define ARM7_LAZY_ENTRIES
+// The Linux front end installs the same fault handler for SH4 and ARM7.
+bool canFaultEntries();
+bool entryPageFault(void *address);
+#endif
+
 void init();
 void term();
 void reset();

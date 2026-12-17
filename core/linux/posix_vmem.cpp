@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include "hw/mem/addrspace.h"
@@ -125,15 +126,22 @@ static int allocate_shared_filemem(unsigned size)
 	fd = ashmem_create_region("RAM", size);
 #else
 	#if !defined(__APPLE__)
-		fd = shm_open("/dcnzorz_mem", O_CREAT | O_EXCL | O_RDWR, S_IREAD | S_IWRITE);
-		shm_unlink("/dcnzorz_mem");
+		// Share the mirrors within this instance only. Never unlink another
+		// instance's object if exclusive creation fails.
+		const std::string name = "/dcnzorz_mem_" + std::to_string(getpid());
+		fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, S_IREAD | S_IWRITE);
+		if (fd >= 0)
+			shm_unlink(name.c_str());
 	#endif
 
 	// if shmem does not work (or using OSX) fallback to a regular file on disk
 	if (fd < 0) {
-		std::string path = get_writable_data_path("dcnzorz_mem");
-		fd = open(path.c_str(), O_CREAT|O_RDWR|O_TRUNC, S_IRWXU|S_IRWXG|S_IRWXO);
-		unlink(path.c_str());
+		// Two cores may fall back at once in the same directory. With
+		// MAP_SHARED, opening the same inode would also share guest RAM.
+		std::string path = get_writable_data_path("dcnzorz_mem.XXXXXX");
+		fd = mkstemp(path.data());
+		if (fd >= 0)
+			unlink(path.c_str());
 	}
 	if (fd >= 0)
 	{

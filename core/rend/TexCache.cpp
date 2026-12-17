@@ -15,6 +15,9 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "TexCache.h"
+#ifdef HAVE_VULKAN
+#include "vulkan/uploadworker.h"
+#endif
 #include "xbrz/xbrz.h"
 #include "hw/pvr/pvr_mem.h"
 #include "hw/mem/addrspace.h"
@@ -34,11 +37,6 @@ const std::array<f32, 16> D_Adjust_LoD_Bias = {
 };
 
 static std::vector<vram_block*> *VramLocks;
-
-static inline void initVramLocks() {
-	if (VramLocks == nullptr)
-		VramLocks = new std::vector<vram_block*>[VRAM_SIZE_MAX / PAGE_SIZE];
-}
 
 //List functions
 //
@@ -60,6 +58,9 @@ static void vramlock_list_remove(vram_block* block)
  
 static void vramlock_list_add(vram_block* block)
 {
+	if (VramLocks == nullptr)
+		VramLocks = new std::vector<vram_block*>[VRAM_SIZE_MAX / PAGE_SIZE];
+
 	u32 base = block->start / PAGE_SIZE;
 	u32 end = block->end / PAGE_SIZE;
 
@@ -79,36 +80,68 @@ static void vramlock_list_add(vram_block* block)
  
 static std::mutex vramlist_lock;
 
+// Caller holds vramlist_lock. A nonempty list of nulls is still protected:
+// invalidating a texture through a different page only removed its pointers.
+static void invalidatePage(std::vector<vram_block *>& list)
+{
+	for (auto& lock : list)
+	{
+		if (lock != nullptr)
+		{
+			lock->texture->invalidate();
+			verify(lock == nullptr);
+		}
+	}
+	list.clear();
+}
+
 bool VramLockedWriteOffset(size_t offset)
 {
-	if (offset >= VRAM_SIZE || VramLocks == nullptr)
+	if (offset >= VRAM_SIZE)
+		return false;
+	std::lock_guard<std::mutex> guard(vramlist_lock);
+	if (VramLocks == nullptr)
 		return false;
 
-	size_t addr_hash = offset / PAGE_SIZE;
-	std::vector<vram_block *>& list = VramLocks[addr_hash];
-
-	{
-		std::lock_guard<std::mutex> lockguard(vramlist_lock);
-
-		for (auto& lock : list)
-		{
-			if (lock != nullptr)
-			{
-				lock->texture->invalidate();
-
-				if (lock != nullptr)
-				{
-					ERROR_LOG(PVR, "Error : pvr is supposed to remove lock");
-					die("Invalid state");
-				}
-			}
-		}
-		list.clear();
-
-		addrspace::unprotectVram((u32)(offset & ~PAGE_MASK), PAGE_SIZE);
-	}
-
+	invalidatePage(VramLocks[offset / PAGE_SIZE]);
+	addrspace::unprotectVram((u32)(offset & ~PAGE_MASK), PAGE_SIZE);
 	return true;
+}
+
+// Deadcast via Flycastrophe #2. Do the fault handler's work before the DMA,
+// unlocking consecutive pages together. GGPO needs the original write faults
+// to snapshot pages for rollback, including pages shared with textures.
+void VramLockedWriteRange(u32 offset, u32 size)
+{
+	// Deferred screen parsing can read and re-lock a page during the DMA.
+	if (size == 0 || config::GGPOEnable
+			|| (config::ThreadedRendering && config::deferRenderDoneWaitEnabled()))
+		return;
+	std::lock_guard<std::mutex> guard(vramlist_lock);
+	if (VramLocks == nullptr)
+		return;
+
+	const u32 pages = VRAM_SIZE / PAGE_SIZE;
+	const u32 first = offset / PAGE_SIZE;
+	const u32 bytes = std::min(size, VRAM_SIZE);
+	const u32 count = std::min<u32>(pages, ((offset & PAGE_MASK) + bytes + PAGE_MASK) / PAGE_SIZE);
+	for (u32 i = 0; i < count; )
+	{
+		const u32 page = (first + i) % pages;
+		if (VramLocks[page].empty())
+		{
+			i++;
+			continue;
+		}
+		// Split at the end of VRAM, even when the DMA wraps.
+		u32 run = 0;
+		do {
+			invalidatePage(VramLocks[page + run]);
+			run++;
+		} while (i + run < count && page + run < pages && !VramLocks[page + run].empty());
+		addrspace::unprotectVram(page * PAGE_SIZE, run * PAGE_SIZE);
+		i += run;
+	}
 }
 
 bool VramLockedWrite(u8* address)
@@ -284,6 +317,9 @@ void BaseTextureCacheData::unprotectVRam()
 
 bool BaseTextureCacheData::Delete()
 {
+#ifdef HAVE_VULKAN
+	waitForUpload();
+#endif
 	unprotectVRam();
 
 	if (custom_load_in_progress > 0)
@@ -297,8 +333,6 @@ bool BaseTextureCacheData::Delete()
 
 BaseTextureCacheData::BaseTextureCacheData(TSP tsp, TCW tcw, int area)
 {
-	initVramLocks();
-
 	if (tcw.VQ_Comp == 1 && tcw.MipMapped == 1)
 		// Star Wars Demolition
 		tcw.ScanOrder = 0;
@@ -435,8 +469,62 @@ void BaseTextureCacheData::ComputeHash()
 	}
 }
 
+#ifdef HAVE_VULKAN
+void BaseTextureCacheData::waitForUpload()
+{
+	if (uploadQueued == deadcast::upload::epoch())
+		deadcast::upload::join();
+}
+
+// The job owns its decoder inputs. Process can release the SH4 before Draw
+// finishes, so threaded rendering snapshots the encoded bytes, including VQ.
+struct TextureDecode
+{
+	const u8 *src;
+	u32 top, width, stride, rows, bpp, levels;
+	bool vq, yuv;
+	TexConvFP32 yuvLod0;
+
+	template<typename Pixel>
+	void decode(u8 *dst, void (*convert)(PixelBuffer<Pixel> *, const u8 *, u32, u32)) const
+	{
+		if (vq)
+			::vq_codebook = src;
+		if (levels == 0)
+		{
+			PixelBuffer<Pixel> pb(reinterpret_cast<Pixel *>(dst), width);
+			convert(&pb, src + top, stride, rows);
+			return;
+		}
+		for (u32 i = 0; i < levels; ++i)
+		{
+			const u32 dim = 1u << i;
+			PixelBuffer<Pixel> pb(reinterpret_cast<Pixel *>(dst), dim);
+			const u8 *input = src + (vq ? VQMipPoint[i] : OtherMipPoint[i] * bpp / 8);
+			if (vq && i == 0)
+			{
+				Pixel square[4];
+				PixelBuffer<Pixel> pb0(square, 2);
+				convert(&pb0, yuv ? src + VQMipPoint[1] : input, 2, 2);
+				*pb.data() = square[3];
+			}
+			else if constexpr (sizeof(Pixel) == 4)
+			{
+				(yuv && i == 0 ? yuvLod0 : convert)(&pb, input, dim, dim);
+			}
+			else
+				convert(&pb, input, dim, dim);
+			dst += (dim * dim * sizeof(Pixel) + 3) & ~size_t(3);
+		}
+	}
+};
+#endif
+
 bool BaseTextureCacheData::Update()
 {
+#ifdef HAVE_VULKAN
+	waitForUpload();
+#endif
 	//texture state tracking stuff
 	Updates++;
 	dirty = 0;
@@ -550,6 +638,48 @@ bool BaseTextureCacheData::Update()
 
 	bool mipmapped = IsMipmapped() && !config::DumpTextures;
 
+#ifdef HAVE_VULKAN
+	// Keep CPU palette conversion, upscaling, custom textures, dumps and
+	// truncated or variable-stride images on their usual synchronous paths.
+	if (deadcast::upload::active() && !textureUpscaling && !config::DumpTextures
+			&& !custom_texture.enabled() && (!IsPaletted() || gpuPalette)
+			&& heightLimit == height && stride == width && (!tcw.ScanOrder || !tcw.StrideSel))
+	{
+		const auto conv32 = need_32bit_buffer ? texconv32 : nullptr;
+		const auto conv8 = tex_type == TextureType::_8 ? texconv8 : nullptr;
+		const auto conv16 = texconv;
+		const auto oldType = tex_type;
+		if (conv32)
+			tex_type = TextureType::_8888;
+		u8 *dst = (conv32 || conv8 || conv16) ? BeginUpload(width, height, mipmapped) : nullptr;
+		if (dst)
+		{
+			TextureDecode job{ &vram[startAddress], mmStartAddress - startAddress, width, stride,
+					heightLimit, u32(tex->bpp), mipmapped ? tsp.TexU + 4u : 0u,
+					bool(tcw.VQ_Comp), tcw.PixelFmt == PixelYUV, pvrTexInfo[Pixel565].TW32 };
+			std::vector<u8> snapshot;
+			if (config::ThreadedRendering)
+				snapshot.assign(job.src, job.src + job.top + size);
+			protectVRam();
+			deadcast::upload::run([job, dst, conv32, conv8, conv16, snapshot = std::move(snapshot)]() mutable {
+				if (!snapshot.empty())
+					job.src = snapshot.data();
+				if (conv32)
+					job.decode(dst, conv32);
+				else if (conv8)
+					job.decode(dst, conv8);
+				else
+					job.decode(dst, conv16);
+			});
+			uploadQueued = deadcast::upload::epoch();
+			PrintTextureName();
+			size = originalSize;
+			return true;
+		}
+		tex_type = oldType;
+	}
+#endif
+
 	if (texconv32 != NULL && need_32bit_buffer)
 	{
 		if (textureUpscaling)
@@ -598,16 +728,19 @@ bool BaseTextureCacheData::Update()
 			// xBRZ scaling
 			if (textureUpscaling)
 			{
+				// xBRZ only supports scale factors 2 to 6. Out of range, scale() returns
+				// without writing the destination buffer.
+				const int factor = std::clamp((int)config::TextureUpscale, 2, 6);
 				PixelBuffer<u32> tmp_buf;
-				tmp_buf.init(width * config::TextureUpscale, height * config::TextureUpscale);
+				tmp_buf.init(width * factor, height * factor);
 
 				if (tcw.PixelFmt == Pixel1555 || tcw.PixelFmt == Pixel4444)
 					// Alpha channel formats. Palettes with alpha are already handled
 					has_alpha = true;
-				UpscalexBRZ(config::TextureUpscale, pb32.data(), tmp_buf.data(), width, height, has_alpha);
+				UpscalexBRZ(factor, pb32.data(), tmp_buf.data(), width, height, has_alpha);
 				pb32.steal_data(tmp_buf);
-				upscaled_w *= config::TextureUpscale;
-				upscaled_h *= config::TextureUpscale;
+				upscaled_w *= factor;
+				upscaled_h *= factor;
 			}
 		}
 		temp_tex_buffer = pb32.data();

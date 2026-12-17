@@ -432,6 +432,7 @@ void compile();
 void *getMemOp(bool load, bool byte);
 template<u32 Pd> void DYNACALL MSR_do(u32 v, u32 mask);
 void DYNACALL interpret(u32 opcode);
+void DYNACALL restoreMode();
 
 extern u8* icPtr;
 extern u8* ICache;

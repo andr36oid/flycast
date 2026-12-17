@@ -24,6 +24,27 @@
 
 static u32 CCN_QACR_TR[2];
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+// Arcade context switches flush two consecutive queues into main RAM.
+// mmu_set_state reselects the handler on transitions to/from full MMU.
+// Look up the page on every PREF: LDTLB can change it between calls.
+static void DYNACALL sqWriteRemapped(u32 dest, Sh4Context *ctx)
+{
+	const u32 address = mmu_RemapSQW(dest);
+	const SQBuffer& packet = ctx->sq_buffer[(dest >> 5) & 1];
+	if (likely((address & 0xfc00001f) == 0x0c000000))
+	{
+		// Aligned physical area 3. As in GetMemPtr, mirror by RAM_MASK.
+		// A 32-byte packet at this alignment cannot straddle the end.
+		memcpy(&mem_b[address & RAM_MASK], &packet, sizeof(packet));
+	}
+	else if (((address >> 26) & 7) == 4)
+		TAWriteSQ(address, ctx->sq_buffer);
+	else
+		WriteMemBlock_nommu_sq(address, &packet);
+}
+#endif
+
 template<bool mmu_on>
 static void DYNACALL sqWrite(u32 dest, Sh4Context *ctx)
 {
@@ -79,6 +100,13 @@ void setSqwHandler()
 	Sh4Context& ctx = p_sh4rcb->cntx;
 	if (CCN_MMUCR.AT == 1)
 	{
+#ifdef FLYCAST_A35_FIGHT_JIT
+		if (!mmu_enabled())
+		{
+			ctx.doSqWrite = &sqWriteRemapped;
+			return;
+		}
+#endif
 		ctx.doSqWrite = &sqWrite<true>;
 	}
 	else

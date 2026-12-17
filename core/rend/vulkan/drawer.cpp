@@ -244,8 +244,13 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		// this one's draw is recorded (from Deadcast)
 		for (const PolyParam *pp = &polys[first]; pp != pp_end; pp++)
 		{
-			__builtin_prefetch(pp + 2);
-			__builtin_prefetch((const char *)(pp + 3) - 1);
+			// A prefetch hint still needs a valid address expression at the tail.
+			if (pp_end - pp > 2)
+			{
+				const auto *ahead = reinterpret_cast<const unsigned char *>(pp + 2);
+				__builtin_prefetch(ahead);
+				__builtin_prefetch(ahead + sizeof(PolyParam) - 1);
+			}
 			if (pp + 1 != pp_end && pp[1].texture != nullptr)
 				((const Texture *)pp[1].texture)->prefetchForDraw();
 			if (pp->count > 2)
@@ -329,6 +334,7 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	offsets.modVolOffset = packer.add(rendContext->modtrig.data(), rendContext->modtrig.size() * sizeof(decltype(*rendContext->modtrig.data())));
 	// Index
 	offsets.indexOffset = packer.add(rendContext->idx.data(), rendContext->idx.size() * sizeof(decltype(*rendContext->idx.data())));
+	packer.endGeometry();
 	// Uniform buffers
 	offsets.vertexUniformOffset = packer.addUniform(&vertexUniforms, sizeof(vertexUniforms));
 	offsets.fragmentUniformOffset = packer.addUniform(&fragmentUniforms, sizeof(fragmentUniforms));
@@ -341,7 +347,7 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	}
 
 	BufferData *buffer = GetMainBuffer(packer.size());
-	packer.upload(*buffer);
+	packer.uploadGeometry(*buffer);
 	curMainBuffer = buffer->buffer.get();
 }
 
@@ -401,6 +407,7 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 		vtxUniforms.depthScale[1] = vtxUniforms.depthScale[2] = vtxUniforms.depthScale[3] = 0.f;
 	}
 
+	deadcast::upload::JoinOnExit waitForGeometry;
 	UploadMainBuffer(vtxUniforms, fragUniforms);
 
 	// Update per-frame descriptor set and bind it

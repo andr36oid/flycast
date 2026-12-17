@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "commandpool.h"
+#include "uploadworker.h"
 #include "vulkan_context.h"
 #ifdef FLYCAST_A35_MALI
 #include "hw/pvr/gpu_probe.h"
@@ -168,6 +169,7 @@ void CommandPool::EndFrame()
 			len--;
 		}
 	}
+	deadcast::upload::join();
 	device.resetFences(fences[index].get());
 	VulkanContext::Instance()->SubmitCommandBuffers(commandBuffers, *fences[index]);
 }

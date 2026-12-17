@@ -33,6 +33,9 @@ struct sched_list
 static u64 sh4_sched_ffb;
 static std::vector<sched_list> sch_list;
 static int sh4_sched_next_id = -1;
+// Lower bound, in cycles from sh4_sched_ffb to any *other* live deadline.
+// Zero disables the shortcut. Derived from the list, never serialized.
+static u32 nextGap;
 
 static u32 sh4_sched_now();
 
@@ -44,31 +47,46 @@ static u32 sh4_sched_remaining(const sched_list& sched, u32 reference)
 		return -1;
 }
 
-void sh4_sched_ffts()
+template<bool trackGap>
+static void findNext()
 {
 	u32 diff = -1;
+	u32 second = 0x7fffffff;
+	u32 ranges = 0;
 	int slot = -1;
-
-	u32 now = sh4_sched_now();
+	const u32 now = sh4_sched_now();
 	for (const sched_list& sched : sch_list)
 	{
-		u32 remaining = sh4_sched_remaining(sched, now);
+		if (sched.end == -1)
+			continue;
+		const u32 remaining = sched.end - now;
+		if (trackGap)
+			ranges |= remaining;
 		if (remaining < diff)
 		{
+			if (trackGap)
+				second = std::min(second, diff);
 			slot = &sched - &sch_list[0];
 			diff = remaining;
 		}
+		else if (trackGap)
+			second = std::min(second, remaining);
 	}
 
+	// Keep the original unsigned choice even for overdue timers, but do
+	// not predict across an ambiguous signed range or equal deadlines.
+	nextGap = trackGap && (ranges >> 31) == 0 && slot != -1 ? second - diff : 0;
 	sh4_sched_ffb -= Sh4cntx.sh4_sched_next;
-
 	sh4_sched_next_id = slot;
-	if (slot != -1)
-		Sh4cntx.sh4_sched_next = diff;
-	else
-		Sh4cntx.sh4_sched_next = SH4_MAIN_CLOCK;
-
+	Sh4cntx.sh4_sched_next = slot != -1 ? diff : SH4_MAIN_CLOCK;
 	sh4_sched_ffb += Sh4cntx.sh4_sched_next;
+}
+
+void sh4_sched_ffts()
+{
+	// An explicit request, removal or state load can change any deadline,
+	// including from within a callback. Only a completed tick builds the gap.
+	findNext<false>();
 }
 
 int sh4_sched_register(int tag, sh4_sched_callback* ssc, void *arg)
@@ -117,11 +135,10 @@ u64 sh4_sched_now64()
 	return sh4_sched_ffb - Sh4cntx.sh4_sched_next;
 }
 
-static void set_deadline(sched_list& sched, int cycles)
+static void set_deadline(sched_list& sched, int cycles, u32 now)
 {
 	verify(cycles == -1 || (cycles >= 0 && cycles <= SH4_MAIN_CLOCK));
 
-	const u32 now = sh4_sched_now();
 	sched.start = now;
 
 	if (cycles == -1)
@@ -139,7 +156,7 @@ static void set_deadline(sched_list& sched, int cycles)
 
 void sh4_sched_request(int id, int cycles)
 {
-	set_deadline(sch_list[id], cycles);
+	set_deadline(sch_list[id], cycles, sh4_sched_now());
 	sh4_sched_ffts();
 }
 
@@ -148,31 +165,22 @@ bool sh4_sched_is_scheduled(int id)
 	return sch_list[id].end != -1;
 }
 
-/* Returns how much time has passed for this callback */
-static int sh4_sched_elapsed(sched_list& sched)
+static inline void handle_cb(sched_list& sched, u32 now)
 {
-	if (sched.end != -1)
-	{
-		int rv = sh4_sched_now() - sched.start;
-		sched.start = sh4_sched_now();
-		return rv;
-	}
-	else
-		return -1;
-}
-
-static void handle_cb(sched_list& sched)
-{
-	int remain = sched.end - sched.start;
-	int elapsd = sh4_sched_elapsed(sched);
-	int jitter = elapsd - remain;
-
+	// Both callers checked that the timer is live and due. Take the
+	// differences modulo 2^32, including across the signed boundary.
+	const int remain = (u32)sched.end - sched.start;
+	const int jitter = now - sched.end;
+	sched.start = now;
 	sched.end = -1;
 	int re_sch = sched.cb(sched.tag, remain, jitter, sched.arg);
 
 	if (re_sch > 0)
-		// The tick scans all deadlines once after dispatching due callbacks.
-		set_deadline(sched, std::max(0, re_sch - jitter));
+	{
+		// Reuse the slice time only while the cached deadline is valid.
+		// On the general path, re-read it after any callback side effects.
+		set_deadline(sched, std::max(0, re_sch - jitter), nextGap != 0 ? now : sh4_sched_now());
+	}
 }
 
 void sh4_sched_tick(int cycles)
@@ -180,23 +188,54 @@ void sh4_sched_tick(int cycles)
 	if (Sh4cntx.sh4_sched_next >= 0)
 		return;
 
-	u32 fztime = sh4_sched_now() - cycles;
-	if (sh4_sched_next_id != -1)
+	const u32 now = sh4_sched_now();
+	const u32 fztime = now - cycles;
+	const u32 late = 0u - Sh4cntx.sh4_sched_next;
+	size_t first = 0;
+	if (likely(late < nextGap && late <= (u32)cycles))
 	{
-		for (sched_list& sched : sch_list)
+		// Exactly one deadline in [fztime, now]. Dispatch it at the
+		// usual slice boundary, with the original jitter correction.
+		first = sh4_sched_next_id;
+		sched_list& sched = sch_list[first];
+		handle_cb(sched, now);
+		if (likely(nextGap != 0))
 		{
+			// No request from the callback. A repeating timer can keep
+			// its place without scanning either the due or future lists.
+			const u32 remaining = sched.end - now;
+			if (likely(sched.end != -1 && remaining < nextGap - late))
+			{
+				nextGap -= late + remaining;
+				sh4_sched_ffb += late + remaining;
+				Sh4cntx.sh4_sched_next = remaining;
+				return;
+			}
+			findNext<true>();
+			return;
+		}
+		// The callback changed the schedule. A later slot may now be
+		// due in this same tick. Never revisit this or earlier slots.
+		++first;
+	}
+	if (sh4_sched_next_id != -1 || first != 0)
+	{
+		for (size_t i = first; i < sch_list.size(); i++)
+		{
+			sched_list& sched = sch_list[i];
 			int remaining = sh4_sched_remaining(sched, fztime);
 			if (remaining >= 0 && remaining <= cycles)
-				handle_cb(sched);
+				handle_cb(sched, sh4_sched_now());
 		}
 	}
-	sh4_sched_ffts();
+	findNext<true>();
 }
 
 void sh4_sched_reset(bool hard)
 {
 	if (hard)
 	{
+		nextGap = 0;
 		sh4_sched_ffb = 0;
 		sh4_sched_next_id = -1;
 		for (sched_list& sched : sch_list)
@@ -214,6 +253,7 @@ void sh4_sched_serialize(Serializer& ser, int id)
 
 void sh4_sched_deserialize(Deserializer& deser, int id)
 {
+	nextGap = 0;
 	deser >> sch_list[id].tag;
 	deser >> sch_list[id].start;
 	deser >> sch_list[id].end;

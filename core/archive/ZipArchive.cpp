@@ -231,3 +231,25 @@ ArchiveFile *ZipArchive::OpenFileByIndex(size_t index)
 	zip_stat_index(zip, index, 0, &stat);
 	return new ZipArchiveFile(zipFile, stat.size, stat.name);
 }
+
+std::string ZipArchive::directoryHash()
+{
+	const zip_int64_t count = zip_get_num_entries(zip, 0);
+	if (count < 0)
+		return {};
+	u64 h = 1469598103934665603ull;
+	auto mix = [&h](u64 v) { h = (h ^ v) * 1099511628211ull; };
+	for (zip_int64_t i = 0; i < count; i++)
+	{
+		zip_stat_t st;
+		constexpr auto fields = ZIP_STAT_NAME | ZIP_STAT_SIZE | ZIP_STAT_CRC;
+		if (zip_stat_index(zip, i, 0, &st) < 0 || (st.valid & fields) != fields)
+			return {};
+		for (const char *p = st.name; *p; p++)
+			mix((u8)*p);
+		mix(0);
+		mix(st.size);
+		mix(st.crc);
+	}
+	return "zip " + std::to_string(h);
+}

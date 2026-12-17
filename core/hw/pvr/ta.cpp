@@ -556,7 +556,7 @@ static inline void advanceTaState(PCW pcw)
 	const u32 current = ta_cur_state;
 #ifdef FLYCAST_A35
 	// A 32-byte vertex in an open 32-byte list leaves the FSM unchanged.
-	if (current == TAS_PLV32 && pcw.ParaType == ParamType_Vertex_Parameter)
+	if (likely(current == TAS_PLV32 && (pcw.full >> 29) == ParamType_Vertex_Parameter))
 		return;
 #endif
 	u32 state_in = (current << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31);
@@ -601,15 +601,36 @@ void logTaSubmission()
 }
 #endif
 
+// With no current context SetCurrentTARC resets all three pointers to
+// null. Only the first packet needs to check this and the previous end
+// retained by ClearPartial. On later packets End() is the write pointer.
+static inline bool packetSpace(u8 *dst)
+{
+	u8 *const root = ta_tad.thd_root;
+	if (unlikely(dst == root))
+	{
+		if (unlikely(ta_ctx == nullptr))
+		{
+			ta_packet_error(true);
+			return false;
+		}
+		dst = ta_tad.thd_old_data;
+	}
+	if (unlikely(dst >= root + TA_DATA_SIZE))
+	{
+		ta_packet_error(false);
+		return false;
+	}
+	return true;
+}
+
 static void DYNACALL ta_thd_data32_i(const simd256_t *data)
 {
-	if (unlikely(ta_ctx == nullptr))
-		return ta_packet_error(true);
-	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
-		return ta_packet_error(false);
+	u8 *const dst = ta_tad.thd_data;
+	if (unlikely(!packetSpace(dst)))
+		return;
 
 	const PCW pcw = *reinterpret_cast<const PCW *>(data);
-	u8 *const dst = ta_tad.thd_data;
 	ta_tad.thd_data = dst + sizeof(*data);
 
 #ifdef FLYCAST_A35_TA_WORKER
@@ -664,10 +685,8 @@ void DYNACALL sqWriteTAFast(u32 dest, Sh4Context *ctx)
 		return ta_thd_data32_i(reinterpret_cast<const simd256_t *>(src));
 #endif
 	u8 *const dst = ta_tad.thd_data;
-	if (unlikely(ta_ctx == nullptr))
-		return ta_packet_error(true);
-	if (unlikely(ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE))
-		return ta_packet_error(false);
+	if (unlikely(!packetSpace(dst)))
+		return;
 
 	u64 w0, w1, w2, w3;
 #if defined(__aarch64__)
@@ -701,6 +720,37 @@ void DYNACALL sqWriteTAFast(u32 dest, Sh4Context *ctx)
 
 void ta_vtx_data(const SQBuffer *data, u32 size)
 {
+#if defined(FLYCAST_A35) && !defined(FLYCAST_A35_TA_WORKER)
+	// DMA can supply entire strips. In a 32-byte polygon list, consecutive
+	// vertex packets have no FSM or interrupt side effects. Keep the write
+	// pointer local until a different packet or the buffer limit. Route
+	// initial packets, commands and overflows through the ordinary path.
+	while (size != 0)
+	{
+		u8 *dst = ta_tad.thd_data;
+		if (ta_cur_state == TAS_PLV32 && dst != ta_tad.thd_root)
+		{
+			const u8 *const end = ta_tad.thd_root + TA_DATA_SIZE;
+			while (size && dst < end)
+			{
+				u32 pcw;
+				std::memcpy(&pcw, data, sizeof(pcw));
+				if ((pcw >> 29) != ParamType_Vertex_Parameter)
+					break;
+				std::memcpy(dst, data, sizeof(*data));
+				dst += sizeof(*data);
+				++data;
+				--size;
+			}
+			ta_tad.thd_data = dst;
+			if (size == 0)
+				break;
+		}
+		ta_thd_data32_i(reinterpret_cast<const simd256_t *>(data));
+		++data;
+		--size;
+	}
+#else
 	while (size >= 4)
 	{
 		ta_thd_data32_i((simd256_t *)data);
@@ -720,4 +770,5 @@ void ta_vtx_data(const SQBuffer *data, u32 size)
 		data++;
 		size--;
 	}
+#endif
 }

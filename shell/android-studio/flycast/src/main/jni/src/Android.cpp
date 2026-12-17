@@ -167,6 +167,22 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_flycast_emulator_emu_JNIdc_initEnv
 			}
 		}
     }
+    // Naomi ROM cache in the app's own cache dir (internal storage, no sdcardfs; Android may clear it when
+    // storage runs low)
+    {
+        jni::String files(filesDirectory, false);
+        if (!files.empty())
+        {
+            std::string cache = files.to_string();
+            size_t slash = cache.find_last_of('/');
+            if (slash != std::string::npos && slash > 0)
+            {
+                cache = cache.substr(0, slash) + "/cache/";
+                if (file_exists(cache) || make_directory(cache))
+                    naomiRomCacheDir = cache + "naomi-rom/";
+            }
+        }
+    }
     INFO_LOG(BOOT, "Config dir is: %s", get_writable_config_path("").c_str());
     INFO_LOG(BOOT, "Data dir is:   %s", get_writable_data_path("").c_str());
 
@@ -359,8 +375,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_flycast_emulator_emu_JNIdc_rendinitNa
 		}
 		else
 		{
-			settings.display.width = width;
-			settings.display.height = height;
+			settings.display.width = std::max(width, 1);
+			settings.display.height = std::max(height, 1);
 		    mainui_reinit();
 		}
 	}

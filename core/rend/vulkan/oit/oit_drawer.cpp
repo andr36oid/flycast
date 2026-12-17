@@ -234,6 +234,7 @@ void OITDrawer::UploadMainBuffer(const OITDescriptorSets::VertexShaderUniforms& 
 	offsets.modVolOffset = packer.add(rendContext->modtrig.data(), rendContext->modtrig.size() * sizeof(decltype(*rendContext->modtrig.data())));
 	// Index
 	offsets.indexOffset = packer.add(rendContext->idx.data(), rendContext->idx.size() * sizeof(decltype(*rendContext->idx.data())));
+	packer.endGeometry();
 	// Uniform buffers
 	offsets.vertexUniformOffset = packer.addUniform(&vertexUniforms, sizeof(vertexUniforms));
 	offsets.fragmentUniformOffset = packer.addUniform(&fragmentUniforms, sizeof(fragmentUniforms));
@@ -263,7 +264,7 @@ void OITDrawer::UploadMainBuffer(const OITDescriptorSets::VertexShaderUniforms& 
 	}
 
 	BufferData *buffer = GetMainBuffer(packer.size());
-	packer.upload(*buffer);
+	packer.uploadGeometry(*buffer);
 	curMainBuffer = buffer->buffer.get();
 }
 
@@ -347,6 +348,7 @@ bool OITDrawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 	}
 
 	// Upload vertex and index buffers
+	deadcast::upload::JoinOnExit waitForGeometry;
 	UploadMainBuffer(vtxUniforms, fragUniforms);
 
 	quadBuffer->Update();

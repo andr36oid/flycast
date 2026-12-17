@@ -30,6 +30,7 @@ public:
 
 	ArchiveFile* OpenFile(const char* name) override;
 	ArchiveFile* OpenFileByCrc(u32 crc) override;
+	std::string directoryHash() override;
 
 	bool Open(hostfs::File *file) override;
 	bool Open(const void *data, size_t size);
@@ -50,6 +51,11 @@ public:
 		zip_fclose(zip_file);
 	}
 	u32 Read(void* buffer, u32 length) override;
+	bool checkEnd() override {
+		// libzip checks the CRC on the read that reaches EOF.
+		u8 byte;
+		return zip_fread(zip_file, &byte, 1) == 0;
+	}
 	size_t length() override {
 		return _length;
 	}

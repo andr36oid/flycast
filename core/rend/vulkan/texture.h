@@ -41,6 +41,8 @@ public:
 		this->device = VulkanContext::Instance()->GetDevice();
 	}
 	Texture(Texture&& other) : BaseTextureCacheData(std::move(other)) {
+		encoded.swap(other.encoded);
+		std::swap(encodedMipmaps, other.encodedMipmaps);
 		std::swap(format, other.format);
 		std::swap(extent, other.extent);
 		std::swap(mipmapLevels, other.mipmapLevels);
@@ -55,6 +57,7 @@ public:
 		std::swap(device, other.device);
 	}
 
+	u8 *BeginUpload(int width, int height, bool mipmapped) override;
 	void UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded = false) override;
 	u64 GetIntId() { return (u64)reinterpret_cast<uintptr_t>(this); }
 	std::string GetId() override { char s[20]; snprintf(s, sizeof(s), "%p", this); return s; }
@@ -74,10 +77,16 @@ public:
 
 private:
 	void Init(u32 width, u32 height, vk::Format format ,u32 dataSize, bool mipmapped, bool mipmapsIncluded);
-	void SetImage(u32 size, const void *data, bool isNew, bool genMipmaps);
+	void formatAndSize(int width, int height, bool mipmapsIncluded, vk::Format& format, u32& dataSize) const;
+	vk::ImageTiling tilingFor(int height, vk::Format format, u32 dataSize, bool mipmapped) const;
+	u8 *SetImage(u32 size, const void *data, bool isNew, bool genMipmaps);
 	void CreateImage(vk::ImageTiling tiling, vk::ImageUsageFlags usage, vk::ImageLayout initialLayout,
 			vk::ImageAspectFlags aspectMask);
 	void GenerateMipmaps();
+
+	// Last successful ordinary VRAM upload, including VQ codebook and small mip levels.
+	std::vector<u8> encoded;
+	bool encodedMipmaps = false;
 
 	vk::Format format = vk::Format::eUndefined;
 	vk::Extent2D extent;
@@ -220,6 +229,7 @@ public:
 		inFlightTextures[currentIndex].insert(texture);
 	}
 
+	bool updateTexture(Texture& t);
 	void Cleanup();
 
 	void Clear()
@@ -232,6 +242,7 @@ public:
 			set.clear();
 		}
 		BaseTextureCache::Clear();
+		encodedBytes = 0;
 	}
 
 private:
@@ -240,7 +251,10 @@ private:
 		for (auto& set : inFlightTextures)
 			set.erase(tex);
 
-		return tex->Delete();
+		if (!tex->Delete())
+			return false;
+		encodedBytes -= tex->encoded.size();
+		return true;
 	}
 
 	template<typename T>
@@ -252,6 +266,7 @@ private:
 			v[currentIndex].clear();
 	}
 
+	size_t encodedBytes = 0;
 	std::vector<std::unordered_set<Texture *>> inFlightTextures;
 	u32 currentIndex = ~0;
 };

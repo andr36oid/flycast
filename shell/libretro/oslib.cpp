@@ -119,11 +119,11 @@ std::string findNaomiBios(const std::string& name)
 {
 	std::string basepath(game_dir_no_slash);
 	basepath += PATH_DEFAULT_SLASH() + name;
-	if (!file_exists(basepath))
+	if (!path_is_valid(basepath.c_str()))
 	{
 		// File not found in system dir, try game dir instead
 		basepath = g_roms_dir + name;
-		if (!file_exists(basepath))
+		if (!path_is_valid(basepath.c_str()))
 			return "";
 	}
 	return basepath;
@@ -131,7 +131,9 @@ std::string findNaomiBios(const std::string& name)
 
 std::string getSavestatePath(int index, bool writable)
 {
-	// Not used
+	// Use the frontend save directory for the companion .blocks file.
+	if (index == 0 && content_name[0] && vmu_dir_no_slash[0] && !settings.content.path.empty())
+		return std::string(vmu_dir_no_slash) + PATH_DEFAULT_SLASH() + content_name + ".state";
 	return "";
 }
 

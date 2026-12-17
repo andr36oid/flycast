@@ -631,6 +631,34 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "enabled",
    },
    {
+      CORE_OPTION_NAME "_code_cache",
+      "Translate Ahead After Loading a State",
+      NULL,
+      "When a game is closed, the emulator remembers which parts of the game's program it had translated. After a save state loads, the parts that are unchanged are translated at once instead of during the first seconds of play, so the game runs smoother right after loading. Loading takes a little longer.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "enabled",
+   },
+   {
+      CORE_OPTION_NAME "_upload_worker",
+      "Prepare Graphics on Another Core",
+      NULL,
+      "Textures and shapes are prepared for the graphics chip on a processor core of their own while the frame is being put together. The picture stays exactly the same. Vulkan only.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
       CORE_OPTION_NAME "_threaded_rendering",
       "Threaded Rendering",
       NULL,
@@ -643,6 +671,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { NULL, NULL },
       },
       "enabled",
+   },
+   {
+      CORE_OPTION_NAME "_vblank_pacing",
+      "Vblank Pacing",
+      NULL,
+      "Each frame the frontend runs emulates exactly one vblank, whether or not the game drew. For frontends that pace the core by its frame rate rather than by blocking on audio; without it, loading screens that draw nothing run several vblanks per frame and their sound arrives in bursts. Needs Threaded Rendering disabled.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
    },
    {
       CORE_OPTION_NAME "_auto_skip_frame",
@@ -694,7 +736,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "enabled",  NULL },
          { NULL, NULL },
       },
-      "disabled",
+      "enabled",
    },
    {
       CORE_OPTION_NAME "_draw_prefetch",
@@ -739,6 +781,23 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "known",
    },
+#ifdef FLYCAST_A35_AICA_DEFERRED
+   {
+      CORE_OPTION_NAME "_sound_worker",
+      "Sound Chip on Its Own Core (Restart Required)",
+      NULL,
+      "The sound chip (its ARM7 processor and the mixing of its 64 channels) runs on a processor core of its own, next to the main processor. The sound stays exactly the same. Auto: on for every game, and off by itself for a game that makes the main processor wait for it more than it saves.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { "auto", "Auto" },
+         { NULL, NULL },
+      },
+      "auto",
+   },
+#endif
    {
       CORE_OPTION_NAME "_widescreen_cheats",
       "Widescreen Cheats (Restart Required)",
@@ -885,6 +944,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "Dump Textures",
       NULL,
       "Every time a new texture is used by the game, it will be saved as a .png file in the 'system/dc/texdump/<game-id>/' folder.",
+      NULL,
+      "hacks",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled",
+   },
+   {
+      CORE_OPTION_NAME "_dump_unique_textures",
+      "Discard Video and Animated Textures",
+      NULL,
+      "Skip dumping video (YUV) and already updated textures.",
       NULL,
       "hacks",
       {

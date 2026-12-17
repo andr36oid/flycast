@@ -118,6 +118,13 @@ void term()
 #endif
 }
 
+static void saveSvcBank()
+{
+	reg[R13_SVC].I = reg[13].I;
+	reg[R14_SVC].I = reg[14].I;
+	reg[SPSR_SVC].I = reg[RN_SPSR].I;
+}
+
 static void CPUSwitchMode(int mode, bool saveState)
 {
 	CPUUpdateCPSR();
@@ -146,9 +153,7 @@ static void CPUSwitchMode(int mode, bool saveState)
 		reg[SPSR_IRQ].I =  reg[RN_SPSR].I;
 		break;
 	case 0x13:
-		reg[R13_SVC].I  = reg[13].I;
-		reg[R14_SVC].I  = reg[14].I;
-		reg[SPSR_SVC].I =  reg[RN_SPSR].I;
+		saveSvcBank();
 		break;
 	case 0x17:
 		reg[R13_ABT].I  = reg[13].I;
@@ -361,6 +366,12 @@ void update_armintc()
 //
 namespace recompiler {
 
+// Exception returns restore the mode saved in the current SPSR.
+void DYNACALL restoreMode()
+{
+	CPUSwitchMode(reg[RN_SPSR].I & 0x1f, false);
+}
+
 //Emulate a single arm op, passed in opcode
 
 void DYNACALL interpret(u32 opcode)
@@ -402,8 +413,20 @@ void DYNACALL MSR_do(u32 v, u32 mask)
 	}
 	else
 	{
+		// MSR CPSR_fc staying in supervisor mode (bit 4 is forced on).
+		// The two written bytes replace all fields built by CPUUpdateCPSR.
+		// Switching SVC -> SVC would save the bank and reload those same
+		// registers. Keep the bank writes, including the saved SPSR.
+		if (mask == 9 && armMode == 0x13 && (v & 0xf) == 3)
+		{
+			saveSvcBank();
+			reg[RN_CPSR].I = (v & 0xff0000ff) | 0x10;
+			CPUUpdateFlags();
+			return;
+		}
+
 		CPUUpdateCPSR();
-	
+
 		u32 newValue = reg[RN_CPSR].I;
 		if(armMode > 0x10)
 		{

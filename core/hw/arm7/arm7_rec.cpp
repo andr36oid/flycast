@@ -26,6 +26,9 @@
 #include "hw/aica/aica_if.h"
 #include "oslib/virtmem.h"
 #include "arm_mem.h"
+#ifdef ARM7_LAZY_ENTRIES
+#include <sys/mman.h>
+#endif
 
 #if 0
 // for debug
@@ -47,6 +50,10 @@ namespace recompiler {
 
 u8* icPtr;
 u8* ICache;
+#ifdef ARM7_LAZY_ENTRIES
+// Isolate the table on both 4 KiB and 16 KiB hosts.
+alignas(MAX_PAGE_SIZE)
+#endif
 void (*EntryPoints[ARAM_SIZE_MAX / 4])();
 
 DECLARE_CODE_CACHE(ARM7_TCB, ICacheSize)
@@ -659,6 +666,17 @@ void flush()
 	icPtr = ICache;
 	arm7backend_flush();
 	verify(arm_compilecode != nullptr);
+#ifdef ARM7_LAZY_ENTRIES
+	// A reset invalidates every block, including those in the upper ARAM
+	// mirrors. On first access the handler installs this reset's compile stub.
+	static_assert(sizeof(EntryPoints) % MAX_PAGE_SIZE == 0);
+	if (canFaultEntries() && mprotect(EntryPoints, sizeof(EntryPoints), PROT_NONE) == 0)
+	{
+		madvise(EntryPoints, sizeof(EntryPoints), MADV_DONTNEED);
+		return;
+	}
+	virtmem::region_unlock(EntryPoints, sizeof(EntryPoints));
+#endif
 	for (u32 i = 0; i < std::size(EntryPoints); i++)
 		EntryPoints[i] = arm_compilecode;
 }
@@ -729,6 +747,56 @@ void *getMemOp(bool Load, bool Byte)
 }
 
 } // namespace recompiler
+
+#ifdef ARM7_LAZY_ENTRIES
+bool entryPageFault(void *address)
+{
+	using recompiler::EntryPoints;
+	const uintptr_t offset = (uintptr_t)address - (uintptr_t)EntryPoints;
+	if (offset >= sizeof(EntryPoints))
+		return false;
+
+	// Only the active ARM7 executor accesses the table. A first read
+	// (dispatch) or write (compilation) initializes one complete page.
+	auto page = EntryPoints + (offset & ~PAGE_MASK) / sizeof(*EntryPoints);
+	virtmem::ondemand_page(page, PAGE_SIZE);
+	for (size_t i = 0; i < PAGE_SIZE / sizeof(*page); ++i)
+		page[i] = arm_compilecode;
+	return true;
+}
+#endif
+
+#ifdef NO_REND
+// Host test builds: the ARM7 sound RAM, the block entry table and where the code cache is, for instruction
+// profiles (tooling/tests/flycast-a35/arm7-hot.py maps hot ARM64 blocks back to ARM7 addresses)
+void dumpForTests(const char *dir)
+{
+	std::string base(dir);
+	if (FILE *f = fopen((base + "/arm7-aram.bin").c_str(), "wb"))
+	{
+		fwrite(&aica_ram[0], 1, settings.platform.aram_size, f);
+		fclose(f);
+	}
+	if (FILE *f = fopen((base + "/arm7-entries.bin").c_str(), "wb"))
+	{
+#ifdef ARM7_LAZY_ENTRIES
+		// A kernel write from an inaccessible page would return EFAULT
+		// without delivering a userspace fault. Touch each page first.
+		volatile const u8 *bytes = reinterpret_cast<const u8 *>(recompiler::EntryPoints);
+		for (size_t i = 0; i < sizeof(recompiler::EntryPoints); i += PAGE_SIZE)
+			(void)bytes[i];
+#endif
+		fwrite(recompiler::EntryPoints, sizeof(recompiler::EntryPoints[0]), std::size(recompiler::EntryPoints), f);
+		fclose(f);
+	}
+	if (FILE *f = fopen((base + "/arm7-cache.txt").c_str(), "w"))
+	{
+		fprintf(f, "icache %p rx_offset %lld size %u compile %p\n", recompiler::ICache, (long long)recompiler::rx_offset,
+				(unsigned)recompiler::ICacheSize, (void *)arm_compilecode);
+		fclose(f);
+	}
+}
+#endif
 
 // Run a timeslice of arm7
 

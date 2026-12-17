@@ -564,7 +564,7 @@ void mmu_TranslateSQW(u32 adr, u32 *out)
 		//This will only work for 1 mb pages .. hopefully nothing else is used
 		//*FIXME* to work for all page sizes ?
 
-		*out = sq_remap[(adr >> 20) & 0x3F] | (adr & 0xFFFE0);
+		*out = mmu_RemapSQW(adr);
 	}
 	else
 	{

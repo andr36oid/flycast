@@ -49,6 +49,7 @@ public:
 
 	void Term() override
 	{
+		deadcast::upload::stop();
 		try {
 			DEBUG_LOG(RENDERER, "OITVulkanRenderer::Term");
 			GetContext()->WaitIdle();
@@ -91,6 +92,7 @@ public:
 
 	bool Render() override
 	{
+		deadcast::upload::JoinOnExit waitForTextures;
 		try {
 			OITDrawer *drawer;
 			if (rendContext->isRTT)

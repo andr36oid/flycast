@@ -353,11 +353,13 @@ extern Option<bool> DynarecEnabled;
 // Pages of translated code stay protected after a write, only changed blocks are dropped
 // (blockmanager.cpp, from Deadcast). Applied at the next code cache reset.
 extern Option<bool> KeepCodeProtected;
+extern Option<bool> CodeCache;
 // 0 off, 1 known wait loops skipped (waitloops.cpp, from Deadcast), 2 also short poll loops charged
 // more cycles a pass (decoder.cpp). Applied to code compiled from then on.
 extern Option<int> WaitLoopSkip;
 #ifndef LIBRETRO
 extern Option<int> Sh4Clock;
+#endif
 extern Option<int, false> Sh4IdleSkip;
 #ifdef FLYCAST_A35_FIGHT_JIT
 extern Option<bool, false> Sh4DynamicLink;
@@ -367,13 +369,14 @@ extern Option<bool, false> Sh4Sq64Prefetch;
 extern Option<bool, false> Sh4BranchState;
 extern Option<int, false> Sh4AuditJit;
 extern Option<bool, false> Sh4FastVector;
+extern Option<bool, false> Sh4FastVectorAllGames;
+extern Option<int, false> Sh4PinFr;
 extern Option<bool, false> Sh4VectorLanes;
 extern Option<bool, false> Sh4TwoEntryDispatch;
 extern Option<bool, false> Sh4FollowBranches;
 extern Option<int, false> Sh4SelfLoops;
 extern Option<int, false> Sh4GeometryRegion;
 extern Option<int, false> Sh4ForwardPairs;
-#endif
 #endif
 
 // General
@@ -502,7 +505,6 @@ bool deferRenderDoneWaitEnabled();
 #else
 inline bool deferRenderDoneWaitEnabled() { return false; }
 #endif
-extern Option<bool> NewSwapIntervalDetector;
 #ifdef FLYCAST_A35_MALI
 extern Option<bool> MaliTiming;
 extern Option<bool> MaliTextureDescriptors;
@@ -530,6 +532,9 @@ extern Option<int64_t> PixelBufferSize;
 extern Option<int> AnisotropicFiltering;
 extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force linear
 extern Option<bool> ThreadedRendering;
+extern Option<bool> UploadWorker;
+extern Option<bool> NaomiRomCache;
+extern Option<bool> VblankPacing;
 extern Option<bool> DupeFrames;
 extern Option<bool> NativeDepthInterpolation;
 extern Option<bool> EmulateFramebuffer;

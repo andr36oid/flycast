@@ -390,12 +390,12 @@ T DYNACALL ReadMem_p4mmr(u32 addr)
 	if ((addr & 0x1fffffff) != TMU_TCNT0_addr)
 		DEBUG_LOG(SH4, "read %s", regName(addr));
 
-	/*
-	if (likely(addr == 0xffd80024))
-		return TMU_TCNT(2);
-	if (likely(addr == 0xFFD8000C))
-		return TMU_TCNT(0);
-	*/
+	// The common counter read is aligned and has a constant bank
+	// index. Still run its handler for time, underflow and interrupts.
+	if constexpr (sizeof(T) == 4)
+		if (likely((addr & 0x1fffffff) == TMU_TCNT0_addr))
+			return tmu.getRegister<TMU_TCNT0_addr>().read<u32>(TMU_TCNT0_addr);
+
 	if (likely(addr == 0xFF000028))
 		return (T)CCN_INTEVT;
 	if (likely(addr == 0xFFA0002C))

@@ -41,6 +41,14 @@ static WorkerMode workerMode;
 static bool workerConfigured;
 static bool workerEnabled;
 static int workerTickBatch;
+// aica.Worker 2 (auto): the worker for every game, checked every 2 s of sound: when the emulation thread waited
+// for it more than half as long as it worked, it doesn't pay and the game goes on without it (same samples either
+// way, the switch is exact).
+static bool workerAuto;
+static u64 autoWindowSamples;
+static u64 autoWindowWaitNs;
+static u64 autoWindowBusyNs;
+static u64 autoOffAtSample;	// host tests: switch off here (FLYCAST_LR_AICA_OFF_AT)
 #else
 static std::unique_ptr<AicaBatch> aicaBatch;
 #endif
@@ -51,7 +59,7 @@ static bool batchHasWork;
 static u64 batchIrqFallbacks;
 static u64 synchronousSamples;
 static u64 batchJoins[static_cast<unsigned>(SyncPoint::Count)];
-static void joinBatch();
+static bool joinBatch();
 #ifdef FLYCAST_A35_AICA_DEFERRED
 // aica.TickBatch > 1: the SH4 scheduler ticks once per N samples and the
 // sample index of each deferred write comes from the guest cycle clock.
@@ -87,8 +95,8 @@ void syncPoint(SyncPoint point)
 #endif
 			)
 	{
-		++batchJoins[static_cast<unsigned>(point)];
-		joinBatch();
+		if (joinBatch())
+			++batchJoins[static_cast<unsigned>(point)];
 	}
 #endif
 #ifdef FLYCAST_A35_AICA_PROBE
@@ -141,17 +149,18 @@ void logSyncPoints()
 		const auto count = [](SyncPoint point) { return static_cast<unsigned long long>(batchJoins[static_cast<unsigned>(point)]); };
 #ifdef FLYCAST_A35_AICA_DEFERRED
 		__android_log_print(ANDROID_LOG_INFO, "FlycastAicaBatch",
-				"samples=%llu batches=%llu joins=%llu waits=%llu sleeps=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu reg_read_joins=%llu write_joins=%llu reg_write_joins=%llu dma_joins=%llu vblank_joins=%llu writes=%llu wait_ns=%llu work_ns=%llu wake_ns=%llu wakes=%llu pending=%llu emu_nice=%d worker_nice=%d",
-				(unsigned long long)aicaBatch->sampleCount(), (unsigned long long)aicaBatch->publishedRanges,
+				"samples=%llu batches=%llu joins=%llu waits=%llu sleeps=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu reg_read_joins=%llu write_joins=%llu reg_write_joins=%llu dma_joins=%llu vblank_joins=%llu writes=%llu wait_ns=%llu work_ns=%llu wake_ns=%llu wakes=%llu pending=%llu emu_nice=%d worker_nice=%d local_samples=%llu local_batches=%llu",
+				(unsigned long long)(aicaBatch->sampleCount() - aicaBatch->localSamples), (unsigned long long)aicaBatch->publishedRanges,
 				(unsigned long long)aicaBatch->joinsWithWork, (unsigned long long)aicaBatch->blockedJoins,
 				(unsigned long long)aicaBatch->sleptJoins,
-				(unsigned long long)synchronousSamples, (unsigned long long)batchIrqFallbacks,
+				(unsigned long long)(synchronousSamples + aicaBatch->localSamples), (unsigned long long)batchIrqFallbacks,
 				count(SyncPoint::RamRead), count(SyncPoint::RegisterRead), count(SyncPoint::RamWrite),
 				count(SyncPoint::RegisterWrite), count(SyncPoint::Dma), count(SyncPoint::Vblank),
 				(unsigned long long)aicaBatch->postedWrites, (unsigned long long)aicaBatch->joinWaitNs,
 				(unsigned long long)aicaBatch->workerOverlapNs(), (unsigned long long)aicaBatch->parkedWakeNs(),
 				(unsigned long long)aicaBatch->parkedWakes(), (unsigned long long)aicaBatch->backlog(),
-				aicaBatch->producerNice, aicaBatch->workerNice());
+				aicaBatch->producerNice, aicaBatch->workerNice(),
+				(unsigned long long)aicaBatch->localSamples, (unsigned long long)aicaBatch->localBatches);
 #else
 		__android_log_print(ANDROID_LOG_INFO, "FlycastAicaBatch",
 				"samples=%llu batches=%llu joins=%llu waits=%llu direct=%llu irq_fallbacks=%llu read_joins=%llu write_joins=%llu vblank_joins=%llu",
@@ -245,16 +254,54 @@ static bool UpdateSh4Ints()
 	}
 }
 
+#if defined(FLYCAST_A35_AICA_BATCHED) && defined(FLYCAST_A35_AICA_DEFERRED)
+static bool joinBatch();
+static void checkWorkerPayoff()
+{
+	const u64 samples = aicaBatch->sampleCount();
+	bool off = autoOffAtSample != 0 && samples >= autoOffAtSample;
+	u64 wait = 0, busy = 0;
+	if (!off)
+	{
+		if (samples - autoWindowSamples < 2 * 44100)
+			return;
+		wait = aicaBatch->joinWaitNs - autoWindowWaitNs;
+		busy = aicaBatch->busyNs() - autoWindowBusyNs;
+		autoWindowSamples = samples;
+		autoWindowWaitNs = aicaBatch->joinWaitNs;
+		autoWindowBusyNs = aicaBatch->busyNs();
+		off = wait * 2 > busy;
+	}
+	if (!off)
+		return;
+	joinBatch();
+	workerEnabled = false;
+	NOTICE_LOG(AICA, "Sound worker off for this game: the emulation thread waited %llu us for %llu us of its work",
+			(unsigned long long)(wait / 1000), (unsigned long long)(busy / 1000));
+}
+#endif
+
 #ifdef FLYCAST_A35_AICA_BATCHED
-static void joinBatch()
+// Return true only if this boundary actually consulted the worker queue's join.
+static bool joinBatch()
 {
 	if (!batchHasWork)
-		return;
+		return false;
 #ifdef FLYCAST_A35_AICA_DEFERRED
 	catchUpSamples();
 #endif
 	batchHasWork = false;
-	aicaBatch->join();
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	// Even when executing here, queued samples must leave CDDA reads
+	// pending and deliver SH4 interrupts at the same boundary.
+	onBatchWorker = true;
+	const bool local = aicaBatch->finishLocally();
+	onBatchWorker = false;
+#else
+	const bool local = false;
+#endif
+	if (!local)
+		aicaBatch->join();
 	if (batchIrqRequested.load(std::memory_order_acquire))
 	{
 		batchIrqRequested.store(false, std::memory_order_relaxed);
@@ -263,6 +310,7 @@ static void joinBatch()
 		++batchIrqFallbacks;
 		UpdateSh4Ints();
 	}
+	return !local;
 }
 #endif
 
@@ -361,8 +409,22 @@ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 #ifdef FLYCAST_A35_AICA_DEFERRED
 	if (!workerConfigured && aicaBatch != nullptr)
 	{
-		const int policy = config::AicaWorker;
-		workerEnabled = policy < 0 ? config::isDeadOrAlive2(settings.content.gameId) : policy != 0;
+		// -1 was the default up to 3306 (Dead or Alive 2 only). No menu ever offered it, and Flycast writes every
+		// option to emu.cfg when any setting changes, so a saved -1 is that old default, not a choice: follow
+		// today's default (auto) instead.
+		int policy = config::AicaWorker;
+		if (policy < 0)
+			policy = 2;
+		workerEnabled = policy != 0;
+		workerAuto = policy == 2;
+		autoWindowSamples = aicaBatch->sampleCount();
+		autoWindowWaitNs = aicaBatch->joinWaitNs;
+		autoWindowBusyNs = aicaBatch->busyNs();
+		autoOffAtSample = 0;
+#if defined(LIBRETRO) && defined(NO_REND)
+		if (const char *at = getenv("FLYCAST_LR_AICA_OFF_AT"))
+			autoOffAtSample = autoWindowSamples + strtoull(at, nullptr, 10);
+#endif
 		workerMode = static_cast<WorkerMode>(std::clamp<int>(config::AicaWorkerMode, 0, 3));
 		workerTickBatch = std::clamp<int>(config::AicaTickBatch, 1, 44);
 		aicaBatch->configure(workerMode == WorkerMode::DeferredSpin ? 80 : 0, config::AicaFastJoin);
@@ -370,6 +432,10 @@ static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 	}
 #else
 	const bool workerEnabled = settings.content.gameId == "RDC-0140";
+#endif
+#ifdef FLYCAST_A35_AICA_DEFERRED
+	if (workerAuto && workerEnabled && aicaBatch != nullptr)
+		checkWorkerPayoff();
 #endif
 	if (aicaBatch != nullptr && workerEnabled && !batchDisabledForIrq && !config::GGPOEnable && !config::VmuSound
 			&& cdda.status != cdda_t::Playing)
@@ -583,6 +649,8 @@ void init()
 	}, [](AicaCommandQueue::Write kind, u32 address, u32 value, u32 width) {
 		if (kind == AicaCommandQueue::Write::Register)
 		{
+			// A local batch may have advanced to this write's sample already.
+			onBatchWorker = true;
 			switch (width)
 			{
 			case 1: writeAicaReg(address, static_cast<u8>(value)); break;

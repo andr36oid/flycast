@@ -35,9 +35,17 @@ enum eFReg {
 static eReg alloc_regs[] = { W19, W20, W21, W22, W23, W24, W25, W26, (eReg)-1 };
 static eFReg alloc_fregs[] = { S8, S9, S10, S11, S12, S13, S14, S15, (eFReg)-1 };
 
+#ifdef FLYCAST_A35_FIGHT_JIT
+// ResetCache can relink exits and a retiring block can still fault
+// after mmuOn changed. Use the old stubs' ABI until GenMainloop.
+static bool cacheFullMmu;
+#endif
+
 static inline bool usesCycleRegister()
 {
-#ifdef FLYCAST_A35_REGISTER_CYCLES
+#if defined(FLYCAST_A35_REGISTER_CYCLES) && defined(FLYCAST_A35_FIGHT_JIT)
+	return !cacheFullMmu;
+#elif defined(FLYCAST_A35_REGISTER_CYCLES)
 	return !mmu_enabled();
 #else
 	return false;
@@ -50,14 +58,26 @@ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
 {
 	Arm64RegAlloc(Arm64Assembler *assembler) : assembler(assembler) {}
 
-	void DoAlloc(RuntimeBlockInfo* block)
+	void DoAlloc(RuntimeBlockInfo* block, bool pinFr, bool pinInt)
 	{
+		// FR0..15 use s8..23. XF scalar operands are at most two
+		// pairs (mov64). Vector operands still use the XF context.
+		static const eFReg xfRegs[] = { S24, S25, S26, S27, (eFReg)-1 };
+		const auto *floats = pinFr ? xfRegs : alloc_fregs;
+		if (pinInt)
+		{
+			// R0-R7 in w8-w15, T and R14 in callee-saved w19 and w20.
+			static const eReg local[] = { W21, W22, W23, W24, W25, (eReg)-1 };
+			RegAlloc::DoAlloc(block, local, floats, pinFr ? S8 : -1, W8, W20, W19);
+			return;
+		}
+		const eReg *integers = alloc_regs;
 #ifdef FLYCAST_A35_REGISTER_CYCLES
 		static const eReg regsWithCycleRegister[] = { W19, W20, W21, W22, W23, W24, W25, (eReg)-1 };
 		if (usesCycleRegister())
-			return RegAlloc::DoAlloc(block, regsWithCycleRegister, alloc_fregs);
+			integers = regsWithCycleRegister;
 #endif
-		RegAlloc::DoAlloc(block, alloc_regs, alloc_fregs);
+		RegAlloc::DoAlloc(block, integers, floats, pinFr ? S8 : -1);
 	}
 
 	void Preload(u32 reg, eReg nreg) override;

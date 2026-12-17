@@ -22,6 +22,7 @@
 #include "vulkan.h"
 #include "vmallocator.h"
 #include "utils.h"
+#include "uploadworker.h"
 
 struct BufferData
 {
@@ -120,11 +121,54 @@ public:
 			bufferData.upload(chunks.size(), &chunkSizes[0], &chunks[0], bufOffset);
 	}
 
+	// Uniforms and OIT parameters can point to temporaries in UploadMainBuffer.
+	void endGeometry() { geometryEnd = chunks.size(); }
+
+	// Deadcast: as upload, the large chunks copied on the upload worker (uploadworker.h): what they
+	// point to must stay as it is until the renderer joins it (the end of Drawer::Draw)
+	void uploadGeometry(BufferData& bufferData)
+	{
+		if (!deadcast::upload::active())
+			return upload(bufferData);
+		verify(offset <= bufferData.bufferSize);
+		struct Copy
+		{
+			u8 *dst;
+			const void *src;
+			u32 size;
+		};
+		std::vector<Copy> large;
+		u8 *dst = (u8 *)bufferData.MapMemory();
+		for (size_t i = 0; i < chunks.size(); i++)
+		{
+			if (chunks[i] != nullptr)
+			{
+				if (i < geometryEnd && chunkSizes[i] >= 16384)
+					large.push_back({ dst, chunks[i], chunkSizes[i] });
+				else
+					memcpy(dst, chunks[i], chunkSizes[i]);
+			}
+			dst += chunkSizes[i];
+		}
+		const BufferData *data = &bufferData;
+		if (large.empty())
+		{
+			data->UnmapMemory();
+			return;
+		}
+		deadcast::upload::unmapAfterJoin(data);
+		deadcast::upload::run([large = std::move(large)]() {
+			for (const Copy& copy : large)
+				memcpy(copy.dst, copy.src, copy.size);
+		}, true);
+	}
+
 	vk::DeviceSize size() const {
 		return offset;
 	}
 
 private:
+	size_t geometryEnd = 0;
 	std::vector<const void *> chunks;
 	std::vector<u32> chunkSizes;
 	vk::DeviceSize offset = 0;

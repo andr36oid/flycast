@@ -13,6 +13,20 @@ inline constexpr bool isDeadOrAlive2(std::string_view gameId)
 			|| gameId == "T8116D  50" || gameId == "T3602M";
 }
 
+// SH4 FR0-FR15 kept in host registers across blocks (rec_arm64.cpp usePinnedFr): on where it measured faster
+// (0.6 to 3.6 % less translated code, exact); the 13 other test games lost with it, so unknown games stay off.
+inline bool defaultPinFr(std::string_view id)
+{
+	return isDeadOrAlive2(id)
+			|| id == "HDR-0165" || id == "HDR-0159"     // Sonic Adventure 2, Crazy Taxi 2
+			|| id == "T1401N" || id == "T1401M"         // Soul Calibur
+			|| id == "T1219N"                           // Project Justice
+			|| id == "T-9701N" || id == "T1208N"        // Mortal Kombat Gold, Tech Romancer
+			|| id == "T38706M" || id == "T1222N"        // Ikaruga, GigaWing 2
+			|| id == "MK-51012"                         // Metropolis Street Racer
+			|| id == "Dolphin Blue" || id == "MAMO NORO" || id == "BLOPON";
+}
+
 inline bool resolveGameToggle(const std::string& policy, bool gameDefault)
 {
 	const char *value = policy.c_str();

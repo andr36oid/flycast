@@ -18,7 +18,7 @@ public:
 	using ApplyWrite = void (*)(Write, u32, u32, u32);
 
 	AicaCommandQueue(void (*runSamples)(u32), ApplyWrite apply)
-		: worker([this, runSamples, apply] { consume(runSamples, apply); }) {}
+		: runSamples(runSamples), apply(apply), worker([this] { consume(); }) {}
 
 	~AicaCommandQueue()
 	{
@@ -66,6 +66,27 @@ public:
 	{
 		stage({scheduled, kind == Write::Register ? Kind::Register : Kind::Ram, address, value, width});
 		++postedWrites;
+	}
+
+	// At an SH4 sync point there is no overlap left to gain by waking an
+	// idle worker just to wait for it. Take only the unpublished suffix.
+	bool finishLocally() noexcept
+	{
+		if ((tail == lastPublished && scheduled == lastAdvance)
+				|| !overflow.empty() || tail - lastPublished >= commands.size()
+				|| completed.load(std::memory_order_acquire) != lastPublished || failure)
+			return false;
+
+		// The worker released all published slots and cannot enter execute
+		// again until our next release on published. Leave both cursors in
+		// place and reuse the private slots after consuming their contents.
+		reusable = lastPublished;
+		stageAdvance(); // one free slot guaranteed above
+		localSamples += scheduled - finishedSamples.load(std::memory_order_relaxed);
+		++localBatches;
+		execute(lastPublished, tail);
+		tail = lastPublished;
+		return !failure; // join() propagates a callback exception as usual
 	}
 
 	void join()
@@ -122,10 +143,14 @@ public:
 	u64 backlog() const { return scheduled - finishedSamples.load(std::memory_order_relaxed); }
 	int workerNice() const { return appliedNice.load(std::memory_order_relaxed); }
 	u64 workerOverlapNs() const { return processingWhileWaiting.load(std::memory_order_relaxed); }
+	// time the worker spent making samples and applying writes
+	u64 busyNs() const { return busy.load(std::memory_order_relaxed); }
 	u64 parkedWakeNs() const { return wakeDelay.load(std::memory_order_relaxed); }
 	u64 parkedWakes() const { return wakeCount.load(std::memory_order_relaxed); }
 
 	u64 publishedRanges = 0;
+	u64 localBatches = 0;
+	u64 localSamples = 0;
 	u64 postedWrites = 0;
 	u64 joinsWithWork = 0;
 	u64 blockedJoins = 0;
@@ -248,12 +273,38 @@ private:
 		}
 	}
 
-	void consume(void (*runSamples)(u32), ApplyWrite apply)
+	// Access to the sample cursor and chip state alternates through
+	// completed (worker to producer) and published (producer to worker).
+	void execute(u32 next, u32 end) noexcept
+	{
+		u64 sampleIndex = finishedSamples.load(std::memory_order_relaxed);
+		if (!failure)
+		{
+			try {
+				for (; next != end; ++next)
+				{
+					const Command& command = commands[next % commands.size()];
+					if (command.sampleIndex != sampleIndex)
+					{
+						runSamples(static_cast<u32>(command.sampleIndex - sampleIndex));
+						sampleIndex = command.sampleIndex;
+					}
+					if (command.kind != Kind::Advance)
+						apply(command.kind == Kind::Register ? Write::Register : Write::Ram,
+								command.address, command.value, command.width);
+				}
+			} catch (...) {
+				failure = std::current_exception();
+			}
+		}
+		finishedSamples.store(sampleIndex, std::memory_order_relaxed);
+	}
+
+	void consume()
 	{
 		ThreadName name("Flycast-aica");
 		bool affinity = false;
 		u32 next = 0;
-		u64 sampleIndex = 0;
 		int nice = getpriority(PRIO_PROCESS, 0);
 		for (;;)
 		{
@@ -282,30 +333,13 @@ private:
 			}
 			appliedNice.store(nice, std::memory_order_relaxed);
 			const u64 started = now();
-			if (!failure)
-			{
-				try {
-					for (; next != end; ++next)
-					{
-						const Command& command = commands[next % commands.size()];
-						if (command.sampleIndex != sampleIndex)
-						{
-							runSamples(static_cast<u32>(command.sampleIndex - sampleIndex));
-							sampleIndex = command.sampleIndex;
-						}
-						if (command.kind != Kind::Advance)
-							apply(command.kind == Kind::Register ? Write::Register : Write::Ram,
-									command.address, command.value, command.width);
-					}
-				} catch (...) {
-					failure = std::current_exception();
-				}
-			}
+			execute(next, end);
+			const u64 finished = now();
+			busy.fetch_add(finished - started, std::memory_order_relaxed);
 			const u64 waiting = waitingSince.load(std::memory_order_acquire);
 			if (waiting != 0)
-				processingWhileWaiting.fetch_add(now() - std::max(waiting, started), std::memory_order_relaxed);
+				processingWhileWaiting.fetch_add(finished - std::max(waiting, started), std::memory_order_relaxed);
 			next = end;
-			finishedSamples.store(sampleIndex, std::memory_order_relaxed);
 			completed.store(next, std::memory_order_release);
 			if (!skipWake.load(std::memory_order_relaxed))
 				oslib::wakeCursor(completed);
@@ -328,6 +362,7 @@ private:
 	u32 reusable = 0;
 	alignas(64) std::atomic<u32> published{0};
 	alignas(64) std::atomic<u32> completed{0};
+	std::atomic<u64> busy{0};
 	std::atomic_bool parked{false};
 	alignas(64) std::atomic_bool joinParked{false};
 	std::atomic_bool stopping{false};
@@ -343,6 +378,8 @@ private:
 	std::atomic<u64> wakeDelay{0};
 	std::atomic<u64> wakeCount{0};
 	std::exception_ptr failure;
+	void (*const runSamples)(u32);
+	const ApplyWrite apply;
 	std::thread worker;
 };
 

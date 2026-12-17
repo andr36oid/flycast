@@ -66,7 +66,7 @@ BaseTextureCacheData *BaseVulkanRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 		//if (textureCache.IsInFlight(tf, true))
 		//	textureCache.DestroyLater(tf);
 		tf->SetCommandBuffer(texCommandBuffer);
-		if (!tf->Update())
+		if (!textureCache.updateTexture(*tf))
 		{
 			tf->SetCommandBuffer(nullptr);
 			return nullptr;
@@ -74,6 +74,7 @@ BaseTextureCacheData *BaseVulkanRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 	}
 	else if (tf->IsCustomTextureAvailable())
 	{
+		tf->waitForUpload();
 		tf->deferDeleteResource(&texCommandPool);
 		tf->SetCommandBuffer(texCommandBuffer);
 		tf->CheckCustomTexture();
@@ -86,6 +87,10 @@ BaseTextureCacheData *BaseVulkanRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 
 void BaseVulkanRenderer::Process(TA_context* ctx)
 {
+	if (config::UploadWorker)
+		deadcast::upload::start();
+	else
+		deadcast::upload::stop();
 	rendContext = &ctx->rend;
 	if (!ctx->rend.isRTT) {
 		framebufferRendered = false;
@@ -262,6 +267,7 @@ public:
 
 	void Term() override
 	{
+		deadcast::upload::stop();
 		try {
 			DEBUG_LOG(RENDERER, "VulkanRenderer::Term");
 			GetContext()->WaitIdle();
@@ -302,6 +308,7 @@ public:
 
 	bool Render() override
 	{
+		deadcast::upload::JoinOnExit waitForTextures;
 		try {
 			Drawer *drawer;
 			if (rendContext->isRTT)

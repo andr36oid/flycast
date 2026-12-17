@@ -25,8 +25,28 @@ namespace config {
 
 Option<bool> DynarecEnabled("", true);
 Option<bool> KeepCodeProtected(CORE_OPTION_NAME "_keep_code_protected", false);
+Option<bool> CodeCache(CORE_OPTION_NAME "_code_cache", true);
 Option<int> WaitLoopSkip(CORE_OPTION_NAME "_wait_loop_skip", 1);
 IntOption Sh4Clock(CORE_OPTION_NAME "_sh4clock", 200);
+Option<int, false> Sh4IdleSkip("", 0);
+#ifdef FLYCAST_A35_FIGHT_JIT
+// The Cortex-A35 JIT switches, as in the app (core/cfg/option.cpp): no core options, the app's defaults
+Option<bool, false> Sh4DynamicLink("", true);
+Option<bool, false> Sh4PairedFloatLoad("", true);
+Option<bool, false> Sh4PairedFloatStore("", false);
+Option<bool, false> Sh4Sq64Prefetch("", false);
+Option<bool, false> Sh4BranchState("", true);
+Option<int, false> Sh4AuditJit("", 0);
+Option<bool, false> Sh4FastVector("", true);	// used only for Dead or Alive 2 (RDC-0140)
+Option<bool, false> Sh4FastVectorAllGames("", false);
+Option<int, false> Sh4PinFr("", -1);
+Option<bool, false> Sh4VectorLanes("", false);
+Option<bool, false> Sh4TwoEntryDispatch("", false);
+Option<bool, false> Sh4FollowBranches("", false);
+Option<int, false> Sh4SelfLoops("", 0);
+Option<int, false> Sh4GeometryRegion("", 0);
+Option<int, false> Sh4ForwardPairs("", 0);
+#endif
 
 // General
 
@@ -75,10 +95,9 @@ Option<bool> Fog(CORE_OPTION_NAME "_fog", true);
 Option<bool> FloatVMUs("");
 Option<bool> Rotate90("");
 Option<bool> PerStripSorting("");
-Option<bool> TranslucentRegroup(CORE_OPTION_NAME "_translucent_regroup", false);
+Option<bool> TranslucentRegroup(CORE_OPTION_NAME "_translucent_regroup", true);
 Option<bool> DrawPrefetch(CORE_OPTION_NAME "_draw_prefetch", false);
 // Standalone A35 option (Renderer_if.cpp): kept at upstream behaviour in the core
-Option<bool> NewSwapIntervalDetector("", false);
 Option<bool> DelayFrameSwapping(CORE_OPTION_NAME "_delay_frame_swapping");
 Option<bool> WidescreenGameHacks(CORE_OPTION_NAME "_widescreen_cheats");
 std::array<Option<int>, 4> CrosshairColor {
@@ -95,6 +114,9 @@ Option<bool> IntegerScale("");
 Option<bool> LinearInterpolation("", true);
 Option<bool> VSync("", true);
 Option<bool> ThreadedRendering(CORE_OPTION_NAME "_threaded_rendering", true);
+Option<bool> UploadWorker(CORE_OPTION_NAME "_upload_worker", false);
+Option<bool> NaomiRomCache("", true);	// see core/cfg/option.cpp
+Option<bool> VblankPacing(CORE_OPTION_NAME "_vblank_pacing");
 Option<int> AnisotropicFiltering(CORE_OPTION_NAME "_anisotropic_filtering");
 Option<int> TextureFiltering(CORE_OPTION_NAME "_texture_filtering");
 Option<bool> PowerVR2Filter(CORE_OPTION_NAME "_pvr2_filtering");
@@ -177,4 +199,40 @@ std::array<std::array<Option<int>, 2>, 4> NetworkExpansionDevices{{
 }};
 Option<bool> UsePhysicalVmuMemory(CORE_OPTION_NAME "_linked_vmu_storage", false);
 
+#ifdef FLYCAST_A35
+// the app's Oboe stretch: the frontend paces the sound here
+Option<bool> StretchAudio("", false);
+Option<bool> A35ThreadAffinity("", false);
+Option<bool> StretchConcealment("", false);
+#endif
+#ifdef FLYCAST_A35_AICA_DEFERRED
+// the sound worker stays off: the frontend takes the samples on its own thread
+#ifdef FLYCAST_A35_AICA_DEFERRED
+// value positions of the core option: disabled 0, enabled 1 (every game), auto 2
+Option<int> AicaWorker(CORE_OPTION_NAME "_sound_worker", 2);
+#else
+Option<int> AicaWorker("", 0);
+#endif
+Option<int> AicaWorkerMode("", 1);
+Option<int> AicaTickBatch("", 1);
+Option<bool> AicaFastJoin("", false);
+#endif
+#ifdef FLYCAST_A35_TA_WORKER
+Option<bool> ParallelTASubmission("", false);
+#endif
+#ifdef FLYCAST_A35_MALI
+Option<bool> MaliTiming("", false);
+Option<bool> MaliTextureDescriptors("", false);
+// hardware depth: the game's default (game_defaults.h), as in the app with no setting of its own
+bool MaliHwDepth = false;
+void setMaliHwDepthGameDefault(bool enabled) {
+	MaliHwDepth = enabled;
+}
+Option<bool> MaliClearFrame("", false);
+Option<bool> MaliSkipBinds("", false);
+Option<bool> MaliDynRes("", false);
+Option<int> MaliDynResBudget("", 13000);
+Option<int> MaliDynResFloor("", 5);
+Option<int> MaliRenderWidth("", 100);
+#endif
 } // namespace config

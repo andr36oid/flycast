@@ -19,6 +19,7 @@
 #include "oslib/host_context.h"
 
 #include "hw/sh4/dyna/ngen.h"
+#include "hw/arm7/arm7.h"
 #include "rend/TexCache.h"
 #include "hw/mem/addrspace.h"
 #include "hw/mem/mem_watch.h"
@@ -55,6 +56,9 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 		context_from_segfault(&ctx, segfault_ctx);
 		if (sh4Dynarec->rewriteCodeStore(ctx, si->si_addr))
 		{
+#ifdef NO_REND
+			bm_NoteStoreRewrite();
+#endif
 			context_to_segfault(&ctx, segfault_ctx);
 			return;
 		}
@@ -69,6 +73,11 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 	// FPCB jump table protection
 	if (addrspace::bm_lockedWrite((u8*)si->si_addr))
 		return;
+
+#ifdef ARM7_LAZY_ENTRIES
+	if (aica::arm::entryPageFault(si->si_addr))
+		return;
+#endif
 
 	// fast mem access rewriting
 	host_context_t ctx;
@@ -95,6 +104,16 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 		die("segfault");
 }
 #undef HOST_CTX_READY
+
+#ifdef ARM7_LAZY_ENTRIES
+bool aica::arm::canFaultEntries()
+{
+	// Some test harnesses initialize the core without installing the handler.
+	struct sigaction act;
+	return sigaction(SIGSEGV, nullptr, &act) == 0 && (act.sa_flags & SA_SIGINFO)
+			&& act.sa_sigaction == fault_handler;
+}
+#endif
 
 void os_InstallFaultHandler()
 {

@@ -100,6 +100,15 @@ void Sh4Recompiler::Run()
 
 void AnalyseBlock(RuntimeBlockInfo* blk);
 
+#if defined(FLYCAST_A35) && HOST_CPU == CPU_ARM64 && !defined(FLYCAST_A35_JIT_MAP)
+#define REUSE_SHIL_BUFFER
+// ARM64 relinking and fault rewriting use the emitted code and block
+// metadata. Only JIT map builds need the SHIL after compilation.
+// The SH4 compiler is single-threaded. Lend its last buffer to the next
+// decode, leaving it empty during nested geometry block decodes.
+static std::vector<shil_opcode> spareOps;
+#endif
+
 bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
 {
 	addr = host_code_size = 0;
@@ -138,6 +147,9 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
 	}
 	fpu_cfg=rfpu_cfg;
 	
+#ifdef REUSE_SHIL_BUFFER
+	oplist.swap(spareOps);
+#endif
 	oplist.clear();
 
 	try {
@@ -155,6 +167,14 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
 	return true;
 }
 
+static void compileBlock(RuntimeBlockInfo *block, bool check, bool optimise)
+{
+	sh4Dynarec->compile(block, check, optimise);
+#ifdef REUSE_SHIL_BUFFER
+	spareOps = std::move(block->oplist);
+#endif
+}
+
 //Called to compile code @pc
 static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 {
@@ -162,6 +182,9 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 
 	if (codeBuffer.getFreeSpace() < 32_KB || pc == 0x8c0000e0 || pc == 0xac010000 || pc == 0xac008300)
 		Sh4Recompiler::Instance->ResetCache();
+
+	if (auto code = bm_ActivateBlock(pc))
+		return code;
 
 	RuntimeBlockInfo* rbi = sh4Dynarec->allocateBlock();
 
@@ -182,7 +205,7 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 	}
 	bool do_opts = !rbi->temp_block;
 	bool block_check = !rbi->read_only;
-	sh4Dynarec->compile(rbi, block_check, do_opts);
+	compileBlock(rbi, block_check, do_opts);
 	verify(rbi->code != nullptr);
 
 	bm_AddBlock(rbi);
@@ -190,6 +213,31 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 	codeBuffer.useTempBuffer(false);
 
 	return rbi->code;
+}
+
+bool rdv_Precompile(u32 vaddr, u32 paddr, u32 fpscr, u32 size)
+{
+	// Only called with verified RAM and (for translated code) pinned MMU pages.
+	// Keep space for normal compilation and never trigger a cache reset here.
+	if ((vaddr & 1) || Sh4cntx.sr.FD || bm_GetBlock(paddr) || bm_HasPreparedBlock(paddr)
+			|| smc_hotspots.count(paddr) || codeBuffer.getFreeSpace() < 1_MB
+			|| vaddr == 0x8c0000e0 || vaddr == 0xac010000 || vaddr == 0xac008300)
+		return false;
+	std::unique_ptr<RuntimeBlockInfo> rbi(sh4Dynarec->allocateBlock());
+	fpscr_t fpu;
+	fpu.full = fpscr;
+	if (!rbi->Setup(vaddr, fpu))
+		return false;
+	if (rbi->addr != paddr || rbi->sh4_code_size != size || !rbi->read_only)
+	{
+		rbi->Discard();
+		return false;
+	}
+	rbi->blockcheck_failures = 0;
+	compileBlock(rbi.get(), false, true);
+	verify(rbi->code != nullptr);
+	bm_AddBlock(rbi.release(), true);
+	return true;
 }
 
 DynarecCodeEntryPtr DYNACALL rdv_FailedToFindBlock_pc()
@@ -296,6 +344,12 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 		// Compiling the successor can flush the source block or take a guest exception.
 		if (rv == nullptr)
 			return (void *)bm_GetCodeByVAddr(Sh4cntx.pc);
+		// Stop() can clear CpuRunning before the current timeslice ends.
+		// Dispatch this target as usual, but don't relink a live dynamic
+		// exit in the stopped state: that would bake a CpuRunning check
+		// into future jumps and end later frames before the budget check.
+		if (!Sh4cntx.CpuRunning)
+			return (void *)rv;
 		if (Sh4cntx.pc != dpc || bm_GetBlock(code) != rbi)
 			return (void *)rv;
 	}
@@ -415,6 +469,11 @@ void Sh4Recompiler::Init()
 	verify(CodeCache != nullptr);
 
 	TempCodeCache = CodeCache + CODE_SIZE;
+#ifdef FEAT_NO_RWX_PAGES
+	NOTICE_LOG(DYNAREC, "SH4 code cache at %p, executed at %p, %u bytes", CodeCache, (u8 *)CodeCache + cc_rx_offset, FULL_SIZE);
+#else
+	NOTICE_LOG(DYNAREC, "SH4 code cache at %p, %u bytes", CodeCache, FULL_SIZE);
+#endif
 	sh4Dynarec->init(*getContext(), codeBuffer);
 	bm_ResetCache();
 }
@@ -431,6 +490,9 @@ void Sh4Recompiler::Term()
 #endif
 	CodeCache = nullptr;
 	TempCodeCache = nullptr;
+#ifdef REUSE_SHIL_BUFFER
+	std::vector<shil_opcode>().swap(spareOps);
+#endif
 	bm_Term();
 	super::Term();
 }

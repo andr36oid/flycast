@@ -29,6 +29,7 @@ public:
 	virtual ~ArchiveFile() = default;
 	virtual u32 Read(void *buffer, u32 length) = 0;
 	virtual size_t length() = 0;
+	virtual bool checkEnd() { return true; }
 	virtual const char *getName() { return nullptr; }
 };
 
@@ -38,6 +39,9 @@ public:
 	virtual ~Archive() = default;
 	virtual ArchiveFile *OpenFile(const char *name) = 0;
 	virtual ArchiveFile *OpenFileByCrc(u32 crc) = 0;
+	// Empty if the member names, sizes or checksums are unavailable.
+	virtual std::string directoryHash() { return {}; }
+
 
 protected:
 	virtual bool Open(hostfs::File *file) = 0;

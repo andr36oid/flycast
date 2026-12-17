@@ -23,6 +23,8 @@
 
 #include <sstream>
 #include "arm7_rec.h"
+#include "hw/aica/aica_if.h"
+#include "log/BitSet.h"
 #include <aarch64/macro-assembler-aarch64.h>
 using namespace vixl::aarch64;
 //#include <aarch32/disasm-aarch32.h>
@@ -136,6 +138,9 @@ class Arm7Compiler : public MacroAssembler
 			BindToOffset(&function_label, offset);
 			Bl(&function_label);
 		}
+		// x5 is caller-saved. Restore the wave RAM base on every
+		// return to generated code, without disturbing w0.
+		Mov(x5, reinterpret_cast<uintptr_t>(&aica_ram[0]));
 	}
 
 	Operand getOperand(const ArmOp::Operand& arg, const Register& scratch_reg)
@@ -327,11 +332,6 @@ class Arm7Compiler : public MacroAssembler
 		if (op.op_type != ArmOp::MOV && op.op_type != ArmOp::MVN)
 		{
 			rn = getRegister(w1, arg0);
-			if (!rn.Is(w1))
-			{
-				Mov(w1, rn);
-				rn = w1;
-			}
 			op2 = getOperand(op.arg[1], w2);
 		}
 		else
@@ -354,13 +354,6 @@ class Arm7Compiler : public MacroAssembler
 			{
 				set_carry_bit = true;
 				Mov(w14, (op.arg[1].getImmediate() & 0x80000000) >> 31);
-			}
-			else if (!set_carry_bit)
-			{
-				// Logical ops should only affect the carry bit based on the op2 shift
-				// Here we're not shifting so the carry bit should be preserved
-				set_carry_bit = true;
-				Cset(w14, cs);
 			}
 		}
 
@@ -453,64 +446,90 @@ class Arm7Compiler : public MacroAssembler
 			die("invalid op");
 			break;
 		}
-		if (set_carry_bit || logical_op_set_flags)
+		if (logical_op_set_flags)
 		{
+			// AArch64 logical ops clear C and V. Keep the saved V and
+			// (unless the shifter supplies it) C. MSR ignores bits 27:0.
 			Mrs(x0, NZCV);
+			Ldr(w3, arm_reg_operand(RN_PSR_FLAGS));
+			Bfxil(w0, w3, 0, 30);
 			if (set_carry_bit)
-				Bfi(x0, x14, 29, 1);		// C is bit 29 in NZCV
-			if (logical_op_set_flags)
-			{
-				// ARMv7 logical ops (AND, EOR, ORR, BIC, MOV, MVN, TST, TEQ) leave V alone.
-				// The AArch64 flag-setting equivalents (ANDS, BICS, TST) clear it, so put
-				// back the V the op started with. loadFlags() ran before the op, so the
-				// saved PSR still holds it.
-				Ldr(w3, arm_reg_operand(RN_PSR_FLAGS));
-				Ubfx(w3, w3, 28, 1);		// w3 = V
-				Bfi(x0, x3, 28, 1);			// V is bit 28 in NZCV
-			}
+				Bfi(w0, w14, 29, 1);
 			Msr(NZCV, x0);
 		}
 	}
 
 	void emitMemOp(const ArmOp& op)
 	{
-		Operand arg0 = getOperand(op.arg[0], w2);
-		Register addr_reg = getRegister(w2, arg0);
-		if (!w2.Is(addr_reg))
-			Mov(w2, addr_reg);
-		if (op.pre_index)
+		const bool load = op.op_type == ArmOp::LDR;
+		const Register data = load ? regalloc->map(op.rd.getReg().armreg)
+				: op.arg[2].isImmediate() ? w1 : regalloc->map(op.arg[2].getReg().armreg);
+		const u32 mask = op.byte_xfer ? ARAM_MASK : ARAM_MASK - 3;
+
+		// PC-relative literal. Fold only the address, never the contents.
+		if (load && op.arg[0].isImmediate() && op.arg[1].isNone())
 		{
-			const ArmOp::Operand& offset = op.arg[1];
-			Operand arg1 = getOperand(offset, w1);
-			if (!arg1.IsImmediate())
+			const u32 addr = op.arg[0].getImmediate();
+			if ((addr & 0x800000) == 0)
 			{
-				Register offset_reg = getRegister(w1, arg1);
-				if (op.add_offset)
-					Add(w2, w2, offset_reg);
+				if (op.byte_xfer)
+					Ldrb(data, MemOperand(x5, addr & mask));
 				else
-					Sub(w2, w2, offset_reg);
-			}
-			else if (offset.isImmediate() && offset.getImmediate() != 0)
-			{
-				if (op.add_offset)
-					Add(w2, w2, offset.getImmediate());
-				else
-					Sub(w2, w2, offset.getImmediate());
+				{
+					Ldr(data, MemOperand(x5, addr & mask));
+					if (addr & 3)
+						Ror(data, data, (addr & 3) * 8);
+				}
+				return;
 			}
 		}
-		Mov(w0, w2);
-		if (op.op_type == ArmOp::STR)
+
+		Register addr = getRegister(w2, getOperand(op.arg[0], w2));
+		if (op.pre_index && !op.arg[1].isNone())
 		{
-			if (op.arg[2].isImmediate())
-				Mov(w1, op.arg[2].getImmediate());
-			else
-				Mov(w1, regalloc->map(op.arg[2].getReg().armreg));
+			Operand offset = getOperand(op.arg[1], w1);
+			if (!offset.IsImmediate() || offset.GetImmediate() != 0)
+			{
+				if (op.add_offset)
+					Add(w2, addr, offset);
+				else
+					Sub(w2, addr, offset);
+				addr = w2;
+			}
 		}
+		if (!load && op.arg[2].isImmediate())
+			Mov(w1, op.arg[2].getImmediate());
 
-		call(recompiler::getMemOp(op.op_type == ArmOp::LDR, op.byte_xfer));
+		// Only bit 23 selects registers in the 24-bit ARM address space.
+		// Keep the helper for all MMIO, including IRQ acknowledgements.
+		Label ram, done;
+		Tbz(addr, 23, &ram);
+		Mov(w0, addr);
+		if (!load)
+			Mov(w1, data);
+		call(recompiler::getMemOp(load, op.byte_xfer));
+		if (load)
+			Mov(data, w0);
+		B(&done);
 
-		if (op.op_type == ArmOp::LDR)
-			Mov(regalloc->map(op.rd.getReg().armreg), w0);
+		Bind(&ram);
+		And(w3, addr, mask);
+		const MemOperand mem(x5, x3);
+		if (load && op.byte_xfer)
+			Ldrb(data, mem);
+		else if (load)
+		{
+			// ARM7 reads the aligned word and rotates. Get the shift
+			// before the load, since the base can be the destination.
+			Lsl(w1, addr, 3);
+			Ldr(data, mem);
+			Ror(data, data, w1);
+		}
+		else if (op.byte_xfer)
+			Strb(data, mem);
+		else
+			Str(data, mem);
+		Bind(&done);
 	}
 
 	void emitBranch(const ArmOp& op)
@@ -518,10 +537,7 @@ class Arm7Compiler : public MacroAssembler
 		if (op.arg[0].isImmediate())
 			Mov(w0, op.arg[0].getImmediate());
 		else
-		{
-			Mov(w0, regalloc->map(op.arg[0].getReg().armreg));
-			And(w0, w0, 0xfffffffc);
-		}
+			And(w0, regalloc->map(op.arg[0].getReg().armreg), 0xfffffffc);
 		Str(w0, arm_reg_operand(R15_ARM_NEXT));
 	}
 
@@ -548,11 +564,173 @@ class Arm7Compiler : public MacroAssembler
 			call((void*)recompiler::MSR_do<0>);
 	}
 
+	void chargeCycles(u32 ticks)
+	{
+		Ldr(w0, arm_reg_operand(CYCL_CNT));
+		Sub(w0, w0, ticks);
+		Str(w0, arm_reg_operand(CYCL_CNT));
+	}
+
+	void emitMultiply(u32 opcode)
+	{
+		const auto rd = Arm7Reg((opcode >> 16) & 15);
+		const bool accumulate = opcode & (1 << 21);
+		Ldr(w0, arm_reg_operand(Arm7Reg(opcode & 15)));
+		Ldr(w1, arm_reg_operand(Arm7Reg((opcode >> 8) & 15)));
+		if (accumulate)
+		{
+			Ldr(w2, arm_reg_operand(Arm7Reg((opcode >> 12) & 15)));
+			Madd(w0, w0, w1, w2);
+		}
+		else
+			Mul(w0, w0, w1);
+		Str(w0, arm_reg_operand(rd));
+		if (opcode & (1 << 20))
+		{
+			// MULS/MLAS update only N and Z.
+			Tst(w0, w0);
+			Mrs(x2, NZCV);
+			Ldr(w3, arm_reg_operand(RN_PSR_FLAGS));
+			Bfxil(w2, w3, 0, 30);
+			Str(w2, arm_reg_operand(RN_PSR_FLAGS));
+		}
+
+		// arm-new.h charges 8..11 cycles for MUL, one extra for MLA.
+		// Count leading zero bytes in Rs (in ~Rs for negative inputs).
+		// Setting bit 0 caps the discount at three even for 0 and -1.
+		Eor(w1, w1, Operand(w1, ASR, 31));
+		Orr(w1, w1, 1);
+		Clz(w1, w1);
+		Ldr(w0, arm_reg_operand(CYCL_CNT));
+		Sub(w0, w0, accumulate ? 12 : 11);
+		Add(w0, w0, Operand(w1, LSR, 3));
+		Str(w0, arm_reg_operand(CYCL_CNT));
+	}
+
+	// w4 holds the loaded PC or the exception return address.
+	void emitLoadedPC(bool restore)
+	{
+		if (restore)
+		{
+			Str(w4, arm_reg_operand(RN_PC));
+			call((void *)recompiler::restoreMode);
+			Ldr(w4, arm_reg_operand(RN_PC));
+			And(w4, w4, 0xfffffffc);
+		}
+		Str(w4, arm_reg_operand(R15_ARM_NEXT));
+		Add(w4, w4, 4);
+		Str(w4, arm_reg_operand(RN_PC));
+	}
+
+	void emitMultiple(u32 opcode)
+	{
+		const auto base = Arm7Reg((opcode >> 16) & 15);
+		const u32 list = opcode & 0xffff;
+		const u32 count = Common::CountSetBits(list);
+		const bool pre = opcode & (1 << 24);
+		const bool up = opcode & (1 << 23);
+		const bool restore = opcode & (1 << 22);
+		const bool writeBack = opcode & (1 << 21);
+		const bool load = opcode & (1 << 20);
+		Label slow, done;
+
+		// Keep the low address bits for writeback. Check the entire
+		// aligned span before any store so MMIO and wraps can fall back.
+		Ldr(w0, arm_reg_operand(base));
+		if (!up)
+			Sub(w0, w0, count * 4);
+		if (pre == up)
+			Add(w1, w0, 4);
+		else
+			Mov(w1, w0);
+		Tbnz(w1, 23, &slow);
+		And(w1, w1, ARAM_MASK - 3);
+		Cmp(w1, ARAM_SIZE - count * 4);
+		B(hi, &slow);
+		Add(x2, x5, x1);
+		if (writeBack)
+		{
+			if (up)
+				Add(w0, w0, count * 4);
+			Str(w0, arm_reg_operand(base));
+		}
+
+		// The allocator has flushed all guest registers at this boundary.
+		// Adjacent words can move together on the little-endian host.
+		u32 offset = 0;
+		for (u32 r = 0; r < RN_PC; ++r)
+		{
+			if (!(list & (1u << r)))
+				continue;
+			const bool pair = r + 1 < RN_PC && (list & (2u << r));
+			const Register data = pair ? Register(x4) : Register(w4);
+			const MemOperand mem(x2, offset);
+			const MemOperand reg = arm_reg_operand(Arm7Reg(r));
+			Ldr(data, load ? mem : reg);
+			Str(data, load ? reg : mem);
+			offset += pair ? 8 : 4;
+			if (pair)
+				++r;
+		}
+		const bool loadPC = load && (list & 0x8000);
+		if (loadPC)
+		{
+			Ldr(w4, MemOperand(x2, offset));
+			emitLoadedPC(restore);
+		}
+		chargeCycles(8 + 2 * count + loadPC);
+		B(&done);
+		Bind(&slow);
+		Mov(w0, opcode);
+		call((void *)recompiler::interpret);
+		Bind(&done);
+	}
+
 	void emitFallback(const ArmOp& op)
 	{
 		set_flags = false;
-		Mov(w0, op.arg[0].getImmediate());
-		call((void*)recompiler::interpret);
+		const u32 opcode = op.arg[0].getImmediate();
+		const u32 body = opcode & 0x0fffffff;
+		const bool multiply = (body & 0x0fc000f0) == 0x90;
+		const bool exceptionReturn = body == 0x01b0f00e || body == 0x025ef004; // MOVS pc,lr / SUBS pc,lr,#4
+		const u32 base = (body >> 16) & 15;
+		const bool loadPC = (body & 0x108000) == 0x108000;
+		// Keep user-bank transfers, stores of PC and writeback aliases
+		// with the interpreter. S with a loaded PC restores the mode.
+		const bool multiple = (body & 0x0e000000) == 0x08000000 && (body & 0xffff)
+				&& base != RN_PC && (!(body & (1 << 21)) || !(body & (1 << base)))
+				&& (loadPC || !(body & ((1 << 22) | 0x8000)));
+		if (op.condition == ArmOp::UC || !(multiple || multiply || exceptionReturn))
+		{
+			Mov(w0, opcode);
+			call((void *)recompiler::interpret);
+			return;
+		}
+
+		// The IR leaves cycles at zero for interpreter operations. Pay
+		// the six fetch cycles even when the condition fails.
+		Label taken, done;
+		if (op.condition != ArmOp::AL)
+		{
+			// compile() already loaded NZCV for conditional operations.
+			B(Condition(op.condition), &taken);
+			chargeCycles(6);
+			B(&done);
+			Bind(&taken);
+		}
+		if (multiple)
+			emitMultiple(opcode);
+		else if (multiply)
+			emitMultiply(opcode);
+		else
+		{
+			Ldr(w4, arm_reg_operand(RN_LR));
+			if (body == 0x025ef004)
+				Sub(w4, w4, 4);
+			emitLoadedPC(true);
+			chargeCycles(7);
+		}
+		Bind(&done);
 	}
 
 public:
@@ -561,12 +739,13 @@ public:
 	void compile(const std::vector<ArmOp>& block_ops, u32 cycles)
 	{
 		JITWriteProtect(false);
-		Ldr(w1, arm_reg_operand(CYCL_CNT));
-		Sub(w1, w1, cycles);
+		// The dispatcher already loaded the cycle budget into w3.
+		Sub(w1, w3, cycles);
 		Str(w1, arm_reg_operand(CYCL_CNT));
 
 		regalloc = new AArch64ArmRegAlloc(*this, block_ops);
 
+		bool flagsLive = false;
 		for (u32 i = 0; i < block_ops.size(); i++)
 		{
 			const ArmOp& op = block_ops[i];
@@ -575,12 +754,20 @@ public:
 			set_flags = op.flags & ArmOp::OP_SETS_FLAGS;
 			logical_op_set_flags = op.isLogicalOp() && set_flags;
 			set_carry_bit = false;
-			//bool save_v_flag = true;	// FIXME is this needed?
 
 			Label *condLabel = nullptr;
 
-			if (op.flags & (ArmOp::OP_READS_FLAGS|ArmOp::OP_SETS_FLAGS))
+			// Guest flags are still written through on every update. Reuse
+			// NZCV until an op that can call out (including MMIO).
+			if (!flagsLive && (op.flags & ArmOp::OP_READS_FLAGS))
+			{
 				loadFlags();
+				flagsLive = true;
+			}
+			if (op.op_type > ArmOp::MVN)
+				flagsLive = false;
+			else if (set_flags)
+				flagsLive = true;
 
 			if (op.op_type != ArmOp::FALLBACK)
 				condLabel = startConditional(op.condition);
@@ -690,6 +877,9 @@ public:
 		Mov(x28, x0);		// arm7 registers
 		Mov(x26, x1);		// lookup base
 
+		// Mappings and mask are fixed until the next ARM reset/cache flush.
+		Mov(x5, reinterpret_cast<uintptr_t>(&aica_ram[0]));
+
 		// arm_dispatch:
 		Bind(&arm_dispatch_label);
 		arm_dispatch = GetCursorAddress<void (*)()>();
@@ -699,9 +889,8 @@ public:
 		Ubfx(w2, w0, 2, 21);						// w2 = pc >> 2. Note: assuming address space == 8 MB (23 bits)
 		Cbnz(w1, &arm_dofiq);						// if interrupt pending, handle it
 
-		Add(x2, x26, Operand(x2, Shift::LSL, 3));	// x2 = EntryPoints + pc << 1
-		Ldr(x3, MemOperand(x2));
-		Br(x3);
+		Ldr(x2, MemOperand(x26, x2, LSL, 3));
+		Br(x2);
 
 		// arm_dofiq:
 		Bind(&arm_dofiq);

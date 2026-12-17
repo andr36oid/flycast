@@ -19,6 +19,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "texture.h"
+#include "hw/pvr/pvr_mem.h"
 #ifdef FLYCAST_A35_MALI
 #include "hw/pvr/gpu_probe.h"
 #endif
@@ -150,13 +151,10 @@ void setImageLayout(vk::CommandBuffer const& commandBuffer, vk::Image image, vk:
 	commandBuffer.pipelineBarrier(sourceStage, destinationStage, {}, nullptr, nullptr, imageMemoryBarrier);
 }
 
-void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
+void Texture::formatAndSize(int width, int height, bool mipmapsIncluded, vk::Format& format, u32& dataSize) const
 {
-#ifdef FLYCAST_A35_MALI
-	const u64 uploadStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
-#endif
-	vk::Format format = vk::Format::eUndefined;
-	u32 dataSize = width * height * 2;
+	format = vk::Format::eUndefined;
+	dataSize = width * height * 2;
 	switch (tex_type)
 	{
 	case TextureType::_5551:
@@ -188,6 +186,64 @@ void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped,
 			w /= 2;
 		}
 	}
+}
+
+vk::ImageTiling Texture::tilingFor(int height, vk::Format format, u32 dataSize, bool mipmapped) const
+{
+	vk::FormatProperties formatProperties = physicalDevice.getFormatProperties(format);
+
+	vk::ImageTiling imageTiling = (formatProperties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage)
+			== vk::FormatFeatureFlagBits::eSampledImage
+			? vk::ImageTiling::eOptimal
+			: vk::ImageTiling::eLinear;
+#ifndef __APPLE__
+	// Texture corruption with moltenvk. Perf improvement on other platforms
+	if (height <= 32
+			&& dataSize / height <= 64
+			&& !mipmapped
+			&& (formatProperties.linearTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage) == vk::FormatFeatureFlagBits::eSampledImage)
+		imageTiling = vk::ImageTiling::eLinear;
+#endif
+	return imageTiling;
+}
+
+// Deadcast: record the copies now, supply their data before submission.
+// Linear images keep the synchronous path and its row-pitch handling.
+u8 *Texture::BeginUpload(int width, int height, bool mipmapped)
+{
+	vk::Format format;
+	u32 dataSize;
+	formatAndSize(width, height, mipmapped, format, dataSize);
+	const bool remake = width != (int)extent.width || height != (int)extent.height || format != this->format || !image;
+	if (remake)
+	{
+		if (tilingFor(height, format, dataSize, mipmapped) != vk::ImageTiling::eOptimal)
+			return nullptr;
+		Init(width, height, format, dataSize, mipmapped, mipmapped);
+	}
+	else if (!needsStaging)
+		return nullptr;
+#ifdef FLYCAST_A35_MALI
+	if (config::MaliTiming)
+	{
+		auto& work = gpu_probe::rendererWork;
+		++work.textureUploads;
+		if (tex_type == TextureType::_8888)
+			++work.rgbaUploads;
+		work.textureBytes += dataSize;
+	}
+#endif
+	return SetImage(dataSize, nullptr, remake, false);
+}
+
+void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
+{
+#ifdef FLYCAST_A35_MALI
+	const u64 uploadStart = config::MaliTiming ? gpu_probe::nowUs() : 0;
+#endif
+	vk::Format format;
+	u32 dataSize;
+	formatAndSize(width, height, mipmapsIncluded, format, dataSize);
 	bool isNew = true;
 	if (width != (int)extent.width || height != (int)extent.height
 			|| format != this->format || !this->image)
@@ -216,20 +272,7 @@ void Texture::Init(u32 width, u32 height, vk::Format format, u32 dataSize, bool 
 	if (mipmapped)
 		mipmapLevels += floor(log2(std::max(width, height)));
 
-	vk::FormatProperties formatProperties = physicalDevice.getFormatProperties(format);
-
-	vk::ImageTiling imageTiling = (formatProperties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage)
-			== vk::FormatFeatureFlagBits::eSampledImage
-			? vk::ImageTiling::eOptimal
-			: vk::ImageTiling::eLinear;
-#ifndef __APPLE__
-	// Texture corruption with moltenvk. Perf improvement on other platforms
-	if (height <= 32
-			&& dataSize / height <= 64
-			&& !mipmapped
-			&& (formatProperties.linearTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage) == vk::FormatFeatureFlagBits::eSampledImage)
-		imageTiling = vk::ImageTiling::eLinear;
-#endif
+	const vk::ImageTiling imageTiling = tilingFor(height, format, dataSize, mipmapped);
 	needsStaging = imageTiling != vk::ImageTiling::eLinear;
 	vk::ImageLayout initialLayout;
 	vk::ImageUsageFlags usageFlags = vk::ImageUsageFlagBits::eSampled;
@@ -241,7 +284,7 @@ void Texture::Init(u32 width, u32 height, vk::Format format, u32 dataSize, bool 
 	}
 	else
 	{
-		verify((formatProperties.linearTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage) == vk::FormatFeatureFlagBits::eSampledImage);
+		verify((physicalDevice.getFormatProperties(format).linearTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage) == vk::FormatFeatureFlagBits::eSampledImage);
 		initialLayout = vk::ImageLayout::ePreinitialized;
 	}
 	if (mipmapped && !mipmapsIncluded)
@@ -276,7 +319,7 @@ void Texture::CreateImage(vk::ImageTiling tiling, vk::ImageUsageFlags usage, vk:
 #endif
 }
 
-void Texture::SetImage(u32 srcSize, const void *srcData, bool isNew, bool genMipmaps)
+u8 *Texture::SetImage(u32 srcSize, const void *srcData, bool isNew, bool genMipmaps)
 {
 	verify((bool)commandBuffer);
 
@@ -298,7 +341,9 @@ void Texture::SetImage(u32 srcSize, const void *srcData, bool isNew, bool genMip
 		data = allocation.MapMemory();
 	verify(data != nullptr);
 
-	if (mipmapLevels > 1 && !genMipmaps && tex_type != TextureType::_8888)
+	if (srcData == nullptr)
+		deadcast::upload::unmapAfterJoin(stagingBufferData.get());
+	else if (mipmapLevels > 1 && !genMipmaps && tex_type != TextureType::_8888)
 	{
 		// Each mipmap level must start at a 4-byte boundary
 		u8 *src = (u8 *)srcData;
@@ -336,7 +381,8 @@ void Texture::SetImage(u32 srcSize, const void *srcData, bool isNew, bool genMip
 
 	if (needsStaging)
 	{
-		stagingBufferData->UnmapMemory();
+		if (srcData != nullptr)
+			stagingBufferData->UnmapMemory();
 		// Since we're going to blit to the texture image, set its layout to eTransferDstOptimal
 		setImageLayout(commandBuffer, image.get(), format, mipmapLevels, isNew ? vk::ImageLayout::eUndefined : vk::ImageLayout::eShaderReadOnlyOptimal,
 				vk::ImageLayout::eTransferDstOptimal);
@@ -373,6 +419,7 @@ void Texture::SetImage(u32 srcSize, const void *srcData, bool isNew, bool genMip
 			setImageLayout(commandBuffer, image.get(), format, mipmapLevels, isNew ? vk::ImageLayout::ePreinitialized : vk::ImageLayout::eGeneral,
 					vk::ImageLayout::eShaderReadOnlyOptimal);
 	}
+	return static_cast<u8 *>(data);
 }
 
 void Texture::GenerateMipmaps()
@@ -499,6 +546,48 @@ void FramebufferAttachment::Init(u32 width, u32 height, vk::Format format, const
 #endif
 		}
 	}
+}
+
+// Deadcast / Flycastrophe #8. A write invalidates a whole page, often
+// including other textures. Compare bytes so a hash collision cannot turn
+// into a stale image. Only the renderer owns these snapshots.
+bool TextureCache::updateTexture(Texture& t)
+{
+	const u32 end = t.mmStartAddress + t.size;
+	const u32 bytes = end - t.startAddress;
+	// Planar entries can also hold render targets or use a dynamic stride.
+	// CPU palettes and custom images have inputs outside the encoded range.
+	const bool eligible = end <= VRAM_SIZE && end > t.startAddress
+			&& (t.IsPaletted() ? t.IsGpuHandledPaletted(t.tsp, t.tcw, t.area) : !t.tcw.ScanOrder)
+			&& config::TextureUpscale == 1 && !config::DumpTextures && !custom_texture.enabled()
+			// A deferred RENDER_DONE wait permits writes between decode and snapshot.
+			&& !(config::ThreadedRendering && config::deferRenderDoneWaitEnabled());
+	if (eligible && t.image && t.encoded.size() == bytes && t.encodedMipmaps == t.IsMipmapped()
+			&& !memcmp(t.encoded.data(), &vram[t.startAddress], bytes))
+	{
+		t.waitForUpload();
+		t.Updates++;
+		t.dirty = 0;
+		t.protectVRam();
+		return true;
+	}
+
+	// Bound the total saved input to one VRAM. The worker has its own
+	// snapshot when needed and does not read or modify this one.
+	const bool ok = t.Update();
+	encodedBytes -= t.encoded.size();
+	// Most textures never get rewritten. Start tracking at the first
+	// refresh, so a one-off upload needs no extra allocation or copy.
+	if (ok && eligible && t.Updates > 1 && encodedBytes + bytes <= VRAM_SIZE)
+	{
+		const u8 *src = &vram[t.startAddress];
+		t.encoded.assign(src, src + bytes);
+		t.encodedMipmaps = t.IsMipmapped();
+		encodedBytes += bytes;
+	}
+	else
+		std::vector<u8>().swap(t.encoded);
+	return ok;
 }
 
 void TextureCache::Cleanup()

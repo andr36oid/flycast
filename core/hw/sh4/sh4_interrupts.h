@@ -90,6 +90,18 @@ int UpdateINTC();
 
 void Do_Exception(u32 epc, Sh4ExceptionCode expEvn);
 
+// Shared by SRdecode and the ARM64 inline SR write. Keep the table
+// first for indexed loads and the two input bitsets adjacent for LDP.
+// Serialize the fields individually in their original order.
+struct Sh4InterruptMasks
+{
+	u32 level[16];
+	u32 pending;
+	u32 enabled;
+	u32 decoded;
+};
+extern Sh4InterruptMasks sh4InterruptMasks;
+
 bool SRdecode();
 void SIIDRebuild();
 

@@ -74,6 +74,27 @@ template<u32 translation_type>
 MmuError mmu_full_SQ(u32 va, u32& rv);
 
 #ifdef FAST_MMU
+// Deadcast: pages translated ahead, looked up first while there are any: dyna/codecache.cpp compiles a recorded
+// block with its pages as it found them, the MMU's state (TLB, registers, the lookups' caches and cycles) untouched
+struct MmuPinnedPages
+{
+	u32 count = 0;
+	u32 vpage[3];
+	u32 ppage[3];
+};
+extern MmuPinnedPages mmuPinnedPages;
+static inline bool mmuPinnedLookup(u32 va, u32& rv)
+{
+	for (u32 i = 0; i < mmuPinnedPages.count; i++)
+		if ((va & ~0xfffu) == mmuPinnedPages.vpage[i])
+		{
+			rv = mmuPinnedPages.ppage[i] | (va & 0xfff);
+			return true;
+		}
+	return false;
+}
+
+bool mmu_peek(u32 va, u32& pa);
 static inline MmuError mmu_instruction_translation(u32 va, u32& rv)
 {
 	if (fast_reg_lut[va >> 29] != 0)
@@ -81,6 +102,9 @@ static inline MmuError mmu_instruction_translation(u32 va, u32& rv)
 		rv = va;
 		return MmuError::NONE;
 	}
+
+	if (unlikely(mmuPinnedPages.count != 0) && mmuPinnedLookup(va, rv))
+		return MmuError::NONE;
 
 	return mmu_full_lookup(va, nullptr, rv);
 }
@@ -113,6 +137,14 @@ template<typename T> T DYNACALL mmu_ReadMem(u32 adr);
 u16 DYNACALL mmu_IReadMem16(u32 addr);
 
 template<typename T> void DYNACALL mmu_WriteMem(u32 adr, T data);
+
+// With AT set but full MMU emulation off, store queues use a live
+// table of 1 MiB page mappings. Preserve the low aligned byte offset.
+extern u32 sq_remap[64];
+inline u32 mmu_RemapSQW(u32 adr)
+{
+	return sq_remap[(adr >> 20) & 0x3f] | (adr & 0xfffe0);
+}
 
 void mmu_TranslateSQW(u32 adr, u32* out);
 

@@ -10,6 +10,7 @@
 #include "hw/sh4/sh4_mem.h"
 #include "hw/pvr/pvr_mem.h"
 #include "dmac.h"
+#include "rend/TexCache.h"
 #include "hw/sh4/sh4_interrupts.h"
 #include "hw/holly/holly_intc.h"
 
@@ -69,6 +70,8 @@ void DMAC_Ch2St()
 		{
 			// 64-bit path
 			dst = (dst & 0x00FFFFFF) | 0xa4000000;
+			// Only the 64-bit texture path writes a contiguous VRAM range.
+			VramLockedWriteRange(dst & VRAM_MASK, len);
 			if ((src & RAM_MASK) + len > RAM_SIZE)
 			{
 				u32 newLen = RAM_SIZE - (src & RAM_MASK);

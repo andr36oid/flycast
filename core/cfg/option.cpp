@@ -27,7 +27,8 @@ namespace config {
 
 Option<bool> DynarecEnabled("Dynarec.Enabled", true);
 Option<bool> KeepCodeProtected("Dynarec.KeepCodeProtected", false);
-Option<int> WaitLoopSkip("Dynarec.WaitLoopSkip", 0);
+Option<bool> CodeCache("Dynarec.CodeCache", true);
+Option<int> WaitLoopSkip("Dynarec.WaitLoopSkip", 1);	// known loops (waitloops.cpp)
 Option<int> Sh4Clock("Sh4Clock", 200);
 Option<int, false> Sh4IdleSkip("Sh4IdleSkip", 0);
 #ifdef FLYCAST_A35_FIGHT_JIT
@@ -38,6 +39,8 @@ Option<bool, false> Sh4Sq64Prefetch("Sh4Sq64Prefetch", false);
 Option<bool, false> Sh4BranchState("Sh4BranchState", true);
 Option<int, false> Sh4AuditJit("Sh4AuditJit", 0);
 Option<bool, false> Sh4FastVector("Sh4FastVector", true);	// used only for Dead or Alive 2 (RDC-0140), see rec_arm64.cpp useFastVector()
+Option<bool, false> Sh4FastVectorAllGames("Sh4FastVectorAllGames", false);	// the same for every game (console trials)
+Option<int, false> Sh4PinFr("Sh4PinFr", -1);	// -1 measured games, 0 off, 1 all games (flat mapping)
 Option<bool, false> Sh4VectorLanes("Sh4VectorLanes", false);
 Option<bool, false> Sh4TwoEntryDispatch("Sh4TwoEntryDispatch", false);
 Option<bool, false> Sh4FollowBranches("Sh4FollowBranches", false);
@@ -73,8 +76,10 @@ Option<bool> A35ThreadAffinity("A35ThreadAffinity", false);
 Option<bool> StretchConcealment("aica.StretchConcealment", false);
 #endif
 #ifdef FLYCAST_A35_AICA_DEFERRED
-// -1 enables the worker for measured titles, 0 disables it, 1 opts in for any title.
-Option<int> AicaWorker("aica.Worker", -1);
+// The sound chip on its own thread: 0 off, 1 every game, 2 every game while it pays (aica.cpp checkWorkerPayoff);
+// -1, the default up to 3306 (Dead or Alive 2 only), counts as 2.
+// Exact in every mode: the same samples and the same game.
+Option<int> AicaWorker("aica.Worker", 2);
 Option<int> AicaWorkerMode("aica.WorkerMode", 1);
 // Samples per SH4 scheduler tick while the AICA worker owns the sound chip (1 = per sample).
 Option<int> AicaTickBatch("aica.TickBatch", 1);
@@ -123,7 +128,7 @@ Option<bool> Fog("rend.Fog", true);
 Option<bool> FloatVMUs("rend.FloatVMUs");
 Option<bool> Rotate90("rend.Rotate90");
 Option<bool> PerStripSorting("rend.PerStripSorting");
-Option<bool> TranslucentRegroup("rend.TranslucentRegroup", false);
+Option<bool> TranslucentRegroup("rend.TranslucentRegroup", true);
 Option<bool> DrawPrefetch("rend.DrawPrefetch", false);
 // Do not block the SH4 at RENDER_DONE until the render thread has parsed the frame;
 // wait at the next StartRender instead. Screen renders only.
@@ -134,7 +139,6 @@ bool deferRenderDoneWaitEnabled()
 	return resolveDeferRenderDoneWait(settings.content.gameId, DeferRenderDoneWait.get());
 }
 
-Option<bool> NewSwapIntervalDetector("pvr.NewSwapIntervalDetector", false);
 #ifdef FLYCAST_A35_MALI
 Option<bool> MaliTiming("rend.MaliTiming", false);
 Option<bool> MaliTextureDescriptors("rend.MaliTextureDescriptors", false);
@@ -215,6 +219,11 @@ Option<int64_t> PixelBufferSize("rend.PixelBufferSize", 512_MB);
 Option<int> AnisotropicFiltering("rend.AnisotropicFiltering", 1);
 Option<int> TextureFiltering("rend.TextureFiltering", 0); // Default
 Option<bool> ThreadedRendering("rend.ThreadedRendering", true);
+Option<bool> UploadWorker("rend.UploadWorker", false);
+// Naomi/Atomiswave cartridges: keep the unpacked ROM in a cache file and map it, so the ROM (up to 384 MB)
+// is file-backed instead of anonymous memory (andr36oid, 1 GB consoles)
+Option<bool> NaomiRomCache("naomi.RomCache", true);
+Option<bool> VblankPacing("");
 Option<bool> DupeFrames("rend.DupeFrames", false);
 Option<int> PerPixelLayers("rend.PerPixelLayers", 32);
 #ifdef TARGET_UWP

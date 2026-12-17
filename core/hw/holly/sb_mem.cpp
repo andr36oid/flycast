@@ -46,6 +46,12 @@ T DYNACALL ReadMem_area0(u32 paddr)
 {
 	constexpr u32 sz = (u32)sizeof(T);
 	u32 addr = paddr & 0x01FFFFFF;
+	// Maple installs a write handler only. Its word read is the live
+	// SB register, including during DMA. Never cache the polled value.
+	if constexpr (sz == 4)
+		if (likely(addr == SB_MDST_addr))
+			return SB_MDST;
+
 	const u32 base = addr >> 21;
 
 	switch (expected(base, 2))

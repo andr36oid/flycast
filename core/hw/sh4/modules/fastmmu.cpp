@@ -25,6 +25,9 @@
 #ifdef FAST_MMU
 
 #include "hw/sh4/sh4_mem.h"
+#ifdef FLYCAST_A35_FIGHT_JIT
+#include "emulator.h"
+#endif
 
 extern TLB_Entry UTLB[64];
 // Used when FullMMU is off
@@ -205,6 +208,12 @@ bool UTLB_Sync(u32 entry)
 			mmuOn = true;
 			NOTICE_LOG(SH4, "Enabling on-demand Full MMU support");
 			mmu_set_state();
+#ifdef FLYCAST_A35_FIGHT_JIT
+			// AT was already set, so CCN_MMUCR_write won't reset the
+			// dynarec for this transition. Retire the flat dispatcher,
+			// its linked blocks and their register convention together.
+			emu.getSh4Executor()->ResetCache();
+#endif
 		}
 	}
 	return true;
@@ -212,6 +221,32 @@ bool UTLB_Sync(u32 entry)
 
 void ITLB_Sync(u32 entry)
 {
+}
+
+MmuPinnedPages mmuPinnedPages;
+
+// Inspect a translated page without disturbing the lookup caches, UTLB or SH4 registers.
+bool mmu_peek(u32 va, u32& pa)
+{
+	const TLB_Entry *entry;
+#ifdef USE_WINCE_HACK
+	TLB_Entry resolved{};
+#endif
+	if (!find_entry(va, &entry))
+	{
+#ifdef USE_WINCE_HACK
+		if (!wince_resolve_address(va, resolved))
+			return false;
+		entry = &resolved;
+#else
+		return false;
+#endif
+	}
+	u32 mask = mmu_mask[entry->Data.SZ1 * 2 + entry->Data.SZ0];
+	if (mask == mmu_mask[0])
+		return false; // pins cover whole 4K pages
+	pa = ((entry->Data.PPN << 10) & mask) | (va & ~mask);
+	return true;
 }
 
 //Do a full lookup on the UTLB entry's
@@ -307,6 +342,9 @@ MmuError mmu_data_translation(u32 va, u32& rv)
 		rv = va;
 		return MmuError::NONE;
 	}
+
+	if (unlikely(mmuPinnedPages.count != 0) && mmuPinnedLookup(va, rv))
+		return MmuError::NONE;
 
 	MmuError lookup = mmu_full_lookup(va, nullptr, rv);
 	if (lookup == MmuError::NONE && (rv & 0x1C000000) == 0x1C000000)

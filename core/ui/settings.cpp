@@ -42,6 +42,18 @@ static void gui_settings_advanced()
 				T("Use the interpreter. Very slow but may help in case of a dynarec problem"));
 		ImGui::Columns(1, nullptr, false);
 
+		ImGui::Text("%s", T("Skip Wait Loops"));
+		ImGui::Columns(3, "wait_loops", false);
+		OptionRadioButton(T("Off"), config::WaitLoopSkip, 0,
+				T("Run every wait loop the game has"));
+		ImGui::NextColumn();
+		OptionRadioButton(T("Known Loops"), config::WaitLoopSkip, 1,
+				T("Let time pass in the known wait loops of the Katana library and NBA 2K2 without running them. Same picture, faster when a game is waiting. Recommended"));
+		ImGui::NextColumn();
+		OptionRadioButton(T("Known Loops and Polls"), config::WaitLoopSkip, 2,
+				T("Short loops that only read memory also count more time a pass. Faster in more games, timing may change"));
+		ImGui::Columns(1, nullptr, false);
+
 		OptionSlider(T("SH4 Clock"), config::Sh4Clock, 100, 300,
 				T("Over/Underclock the main SH4 CPU. Default is 200 MHz. Other values may crash, freeze or trigger unexpected nuclear reactions."),
 				"%d MHz");

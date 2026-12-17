@@ -19,6 +19,7 @@
 	#define CC_RX2RW(ptr) (ptr)
 #endif
 
+bool rdv_Precompile(u32 vaddr, u32 paddr, u32 fpscr, u32 size);
 //Called from ngen_FailedToFindBlock
 DynarecCodeEntryPtr DYNACALL rdv_FailedToFindBlock(u32 pc);
 DynarecCodeEntryPtr DYNACALL rdv_FailedToFindBlock_pc();

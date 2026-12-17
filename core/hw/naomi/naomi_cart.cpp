@@ -38,6 +38,30 @@
 #include "serialize.h"
 #include "card_reader.h"
 #include "naomi_flashrom.h"
+// Linux and Android: posix_fallocate, sync_file_range
+#if defined(__linux__) || defined(__ANDROID__)
+#define NAOMI_ROM_CACHE 1
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/file.h>
+#include <cerrno>
+#include <algorithm>
+#if defined(__ANDROID__)
+// bionic declares sync_file_range only from API 26 on, and the RetroArch core is built for API 24.
+// The system call is in every Android kernel: call it directly. The flags are the kernel's own values.
+#include <sys/syscall.h>
+#ifndef SYNC_FILE_RANGE_WAIT_BEFORE
+#define SYNC_FILE_RANGE_WAIT_BEFORE 1
+#define SYNC_FILE_RANGE_WRITE 2
+#define SYNC_FILE_RANGE_WAIT_AFTER 4
+#endif
+#endif
+#endif
 #include "touchscreen.h"
 #include "printer.h"
 #include "oslib/storage.h"
@@ -210,6 +234,332 @@ void naomi_cart_LoadBios(const char *filename)
 	bios_loaded = true;
 }
 
+std::string naomiRomCacheDir;
+
+namespace {
+// A mapping prepared by RomCache that the next Cartridge of the same size adopts instead of malloc.
+struct PendingRomMapping {
+	u8 *ptr = nullptr;
+	u32 size = 0;
+	bool fill = false;	// a new cache file: fill with 0xFF like malloc'ed ROMs
+} pendingRomMapping;
+}
+
+#ifdef NAOMI_ROM_CACHE
+// The unpacked cartridge ROM kept in a file and mapped privately: its pages are file-backed, so under memory
+// pressure the kernel drops and re-reads them instead of swapping them or killing the game (Melty Blood's
+// 384 MB ROM got the foreground emulator killed on 1 GB consoles), and later launches skip the unzip.
+// Only for carts whose ROM the emulation never writes (M1, M2, M4, Atomiswave).
+class RomCache
+{
+public:
+	bool hit = false;
+
+	// the cartridge took the prepared mapping (its size matched)
+	bool adopted() const {
+		return ptr != nullptr && pendingRomMapping.ptr != ptr;
+	}
+
+	~RomCache()
+	{
+		if (pendingRomMapping.ptr != nullptr && pendingRomMapping.ptr == ptr)
+		{
+			// never adopted by a cartridge
+			munmap(ptr, size);
+			pendingRomMapping = {};
+		}
+		if (fd >= 0)
+		{
+			close(fd);
+			unlink(tmpPath.c_str());
+		}
+	}
+
+	void open(const Game *game, Archive *archive, Archive *parent)
+	{
+		size = game->size;
+		dir = naomiRomCacheDir.empty() ? get_writable_data_path("rom-cache/") : naomiRomCacheDir;
+		if (dir.empty())
+			return;
+		if (dir.back() != '/')
+			dir += '/';
+		if (!file_exists(dir) && !make_directory(dir) && !file_exists(dir))
+		{
+			WARN_LOG(NAOMI, "ROM cache: cannot create %s", dir.c_str());
+			return;
+		}
+		// Use the directories of the actual archives (including extension-resolved
+		// parents). Libretro storage has no mtime and replacement sets can be the same size.
+		const std::string childHash = archive ? archive->directoryHash() : "-";
+		const std::string parentHash = parent ? parent->directoryHash() : "-";
+		if (childHash.empty() || parentHash.empty())
+			return;
+		key = "flycast naomi rom cache 2\n" + std::string(game->name) + "\n" + std::to_string(size) + "\n"
+				+ blobDigest(game) + "\n" + childHash + "\n" + parentHash + "\n";
+		binPath = dir + game->name + ".rom";
+		const u64 bytes = size + key.size();
+		const u64 reservation = (bytes + pageSize - 1) & ~(u64)(pageSize - 1);
+
+		// Pin one inode for both the trailer check and the private mapping. Eviction or
+		// replacement by another process is harmless after open.
+		int rfd = ::open(binPath.c_str(), O_RDONLY | O_CLOEXEC);
+		if (rfd >= 0)
+		{
+			struct stat st;
+			std::string trailer(key.size(), 0);
+			if (fstat(rfd, &st) == 0 && (u64)st.st_size == bytes
+					&& pread(rfd, trailer.data(), trailer.size(), size) == (ssize_t)trailer.size() && trailer == key)
+			{
+				void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, rfd, 0);
+				if (p != MAP_FAILED)
+				{
+					futimens(rfd, nullptr);
+					close(rfd);
+					ptr = (u8 *)p;
+					hit = true;
+					pendingRomMapping = { ptr, size, false };
+					NOTICE_LOG(NAOMI, "ROM cache: mapped %s", binPath.c_str());
+					return;
+				}
+			}
+			close(rfd);
+		}
+		// Serialize accounting, reservation and rename, but not decompression or sync.
+		auto lock = lockDirectory();
+		if (!lock || !prune(lock.get(), reservation))
+			return;
+		struct statvfs vfs;
+		if (statvfs(dir.c_str(), &vfs) != 0)
+			return;
+		u64 avail = (u64)vfs.f_bavail * vfs.f_frsize;
+		// leave 1 GB free (Android calls storage low below 5 % or 500 MB)
+		if (avail < reservation + 1_GB)
+		{
+			NOTICE_LOG(NAOMI, "ROM cache: not enough free space in %s (%llu MB free)", dir.c_str(), (unsigned long long)(avail >> 20));
+			return;
+		}
+		static int counter;
+		tmpPath = binPath + "." + std::to_string(getpid()) + "." + std::to_string(++counter) + ".tmp";
+		fd = ::open(tmpPath.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		if (fd < 0)
+			return;
+		// Fill anonymous pages, then replace completed ranges with clean private
+		// mappings. A failed disk write must return an error, never fault a shared store.
+		void *p = MAP_FAILED;
+		if (flock(fd, LOCK_EX) == 0 && posix_fallocate(fd, 0, bytes) == 0)
+			p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		lock.reset();
+		if (p == MAP_FAILED)
+		{
+			WARN_LOG(NAOMI, "ROM cache: cannot prepare %s", tmpPath.c_str());
+			close(fd);
+			fd = -1;
+			unlink(tmpPath.c_str());
+			return;
+		}
+		ptr = (u8 *)p;
+		pendingRomMapping = { ptr, size, false };
+		fillGaps(game);
+		NOTICE_LOG(NAOMI, "ROM cache: building %s", binPath.c_str());
+	}
+
+	// A blob is in the new cache file: start writing it out, and every 32 MB wait for what was started. Dirty
+	// pages of the file cannot be reclaimed before they are written, so this keeps them few: writing a whole cart
+	// at once stalled the console's storage and memory (the first launch of NGBC took 11 s to show a frame).
+	// The cache cannot be written (a failing card, a full quota) or its source is damaged: stop caching, keep
+	// loading. Ranges already written are mapped from the file, the rest stays in memory, as without a cache.
+	void abandon(const char *why)
+	{
+		if (fd < 0)
+			return;
+		WARN_LOG(NAOMI, "ROM cache: not saved, %s", why);
+		close(fd);
+		fd = -1;
+		unlink(tmpPath.c_str());
+	}
+
+	void written(u32 offset, u32 len)
+	{
+		if (fd < 0)
+			return;
+		if (pwrite(fd, ptr + offset, len, offset) != (ssize_t)len)
+			return abandon("write error");
+		// Only replace whole pages. Adjacent partial pages may still contain
+		// another blob's data. Do not retain an anonymous copy of the cart.
+		const u32 start = (offset + pageSize - 1) & ~(pageSize - 1);
+		const u32 end = (offset + len) & ~(pageSize - 1);
+		// a failed MAP_FIXED leaves the anonymous pages, which hold the same bytes
+		if (start < end && mmap(ptr + start, end - start, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_FIXED, fd, start) == MAP_FAILED)
+			return abandon("remap error");
+		syncRange(offset, len, SYNC_FILE_RANGE_WRITE);
+		inflight += len;
+		if (inflight >= 32_MB)
+		{
+			syncRange(0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+			inflight = 0;
+		}
+	}
+
+	void syncRange(u64 offset, u64 len, unsigned flags)
+	{
+		int result = 0;
+#if defined(__ANDROID__)
+		// Only a writeback hint, so a 32-bit build without this call number simply skips it
+#if defined(__NR_sync_file_range)
+		result = syscall(__NR_sync_file_range, fd, (off64_t)offset, (off64_t)len, flags);
+#endif
+#elif defined(SYNC_FILE_RANGE_WRITE)
+		result = sync_file_range(fd, offset, len, flags);
+#endif
+		// Unsupported hints are harmless, but a wait may consume a writeback
+		// error which a later fdatasync would no longer report.
+		if (result < 0 && (errno == EIO || errno == ENOSPC || errno == EDQUOT))
+			abandon("writeback error");
+	}
+
+	void finish()
+	{
+		if (fd < 0 || !adopted())
+			return;
+		// Sync the last batch before handing the mapped bytes to the game.
+		// One rename publishes both data and identity. No worker survives unload.
+		if (pwrite(fd, key.data(), key.size(), size) != (ssize_t)key.size() || fdatasync(fd) != 0)
+			return abandon("sync error");
+		auto lock = lockDirectory();
+		if (lock && rename(tmpPath.c_str(), binPath.c_str()) == 0)
+		{
+			close(fd);
+			fd = -1;
+			NOTICE_LOG(NAOMI, "ROM cache: saved %s", binPath.c_str());
+		}
+		else
+			abandon("rename error");
+	}
+
+private:
+	std::string dir, binPath, tmpPath, key;
+	int fd = -1;
+	const u32 pageSize = getpagesize();
+	u8 *ptr = nullptr;
+	u32 size = 0;
+	u64 inflight = 0;
+
+	// 0xFF everywhere (as the malloc'ed ROM's memset) except where a Normal blob is read in whole later, so the
+	// new file is not written twice. Not skipped: interleaved blobs (every other word), and a Normal blob that an
+	// earlier Copy reads from (it reads the 0xFF there).
+	void fillGaps(const Game *game)
+	{
+		auto fill = [this](u32 offset, u32 len) {
+			while (len)
+			{
+				u32 n = std::min<u32>(len, 4_MB);
+				memset(ptr + offset, 0xFF, n);
+				written(offset, n);
+				offset += n;
+				len -= n;
+			}
+		};
+		std::vector<std::pair<u32, u32>> covered;
+		for (int i = 0; game->blobs[i].filename != nullptr; i++)
+		{
+			const auto& b = game->blobs[i];
+			if (b.blob_type != Normal || b.offset >= size)
+				continue;
+			const u64 end = std::min<u64>((u64)b.offset + b.length, size);
+			bool readBefore = false;
+			for (int j = 0; j < i; j++)
+			{
+				const auto& c = game->blobs[j];
+				if (c.blob_type == Copy && c.src_offset < end && (u64)c.src_offset + c.length > b.offset)
+					readBefore = true;
+			}
+			if (!readBefore)
+				covered.emplace_back(b.offset, (u32)end);
+		}
+		std::sort(covered.begin(), covered.end());
+		u32 pos = 0;
+		for (const auto& [start, end] : covered)
+		{
+			if (start > pos)
+				fill(pos, start - pos);
+			pos = std::max(pos, end);
+		}
+		if (pos < size)
+			fill(pos, size - pos);
+	}
+
+	static constexpr u64 CacheLimit = 2_GB;
+
+	static std::string blobDigest(const Game *game)
+	{
+		u64 h = 1469598103934665603ull;
+		auto mix = [&h](u64 v) { h = (h ^ v) * 1099511628211ull; };
+		for (int i = 0; game->blobs[i].filename != nullptr; i++)
+		{
+			const auto& b = game->blobs[i];
+			for (const char *p = b.filename; *p; p++)
+				mix((u8)*p);
+			mix(0);
+			mix(b.blob_type); mix(b.offset); mix(b.length); mix(b.crc); mix(b.src_offset);
+		}
+		return std::to_string(h);
+	}
+
+	using Directory = std::unique_ptr<DIR, int (*)(DIR *)>;
+	Directory lockDirectory()
+	{
+		Directory d(opendir(dir.c_str()), closedir);
+		if (d && flock(dirfd(d.get()), LOCK_EX) != 0)
+			d.reset();
+		return d;
+	}
+
+	bool prune(DIR *d, u64 newSize)
+	{
+		struct Entry { std::string rom; time_t used; u64 size; };
+		std::vector<Entry> roms;
+		u64 total = 0;
+		while (dirent *e = readdir(d))
+		{
+			std::string name = e->d_name;
+			std::string full = dir + name;
+			struct stat st;
+			if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+				continue;
+			const u64 bytes = std::max<u64>(st.st_size, (u64)st.st_blocks * 512);
+			if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0)
+			{
+				// The builder holds this lock until rename or exit. PID reuse
+				// and Android's /proc visibility cannot distinguish live builds.
+				int tfd = ::open(full.c_str(), O_RDONLY | O_CLOEXEC);
+				if (tfd < 0 || flock(tfd, LOCK_EX | LOCK_NB) != 0 || unlink(full.c_str()) != 0)
+					total += bytes;
+				if (tfd >= 0)
+					close(tfd);
+			}
+			else if (name.size() > 4 && name.compare(name.size() - 4, 4, ".rom") == 0)
+			{
+				roms.push_back({ full, st.st_mtime, bytes });
+				total += bytes;
+			}
+			else if (name.size() > 8 && name.compare(name.size() - 8, 8, ".rom.key") == 0)
+				unlink(full.c_str()); // version 1
+		}
+		std::sort(roms.begin(), roms.end(), [](const Entry& a, const Entry& b) { return a.used < b.used; });
+		for (const Entry& e : roms)
+		{
+			if (total + newSize <= CacheLimit)
+				break;
+			INFO_LOG(NAOMI, "ROM cache: removing %s", e.rom.c_str());
+			if (unlink(e.rom.c_str()) == 0)
+				total -= e.size;
+		}
+		return total + newSize <= CacheLimit;
+	}
+};
+#endif
+
 static void loadMameRom(const std::string& path, const std::string& fileName, LoadProgress *progress)
 {
 	const Game *game = FindGame(fileName.c_str());
@@ -222,10 +572,11 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 		INFO_LOG(NAOMI, "Opened %s", path.c_str());
 
 	std::unique_ptr<Archive> parent_archive;
+	std::string parentPath;
 	if (game->parent_name != nullptr)
 	{
 		try {
-			std::string parentPath = hostfs::storage().getParentPath(path);
+			parentPath = hostfs::storage().getParentPath(path);
 			parentPath = hostfs::storage().getSubPath(parentPath, game->parent_name);
 			parent_archive.reset(OpenArchive(parentPath));
 		} catch (const FlycastException& e) {
@@ -249,6 +600,14 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 	naomi_cart_LoadBios(fileName.c_str());
 
 	// Now load the cartridge data
+	bool romCached = false;
+#ifdef NAOMI_ROM_CACHE
+	RomCache romCache;
+	if (config::NaomiRomCache && !config::GGPOEnable
+			&& (game->cart_type == M1 || game->cart_type == M2 || game->cart_type == AW
+				|| (game->cart_type == M4 && (game->bios == nullptr || strcmp(game->bios, "segasp") != 0))))
+		romCache.open(game, archive.get(), parent_archive.get());
+#endif
 	try {
 		switch (game->cart_type)
 		{
@@ -290,6 +649,9 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 			die("Unsupported cartridge type\n");
 			break;
 		}
+#ifdef NAOMI_ROM_CACHE
+		romCached = romCache.hit && romCache.adopted();
+#endif
 		CurrentCartridge->SetKey(game->key);
 		NaomiGameInputs = game->inputs;
 		CurrentCartridge->game = game;
@@ -316,6 +678,11 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 
 			u32 len = game->blobs[romid].length;
 
+			if (romCached && (game->blobs[romid].blob_type == Normal || game->blobs[romid].blob_type == InterleavedWord
+					|| game->blobs[romid].blob_type == Copy))
+				// already in the cached ROM
+				continue;
+
 			if (game->blobs[romid].blob_type == Copy)
 			{
 				u8 *dst = (u8 *)CurrentCartridge->GetPtr(game->blobs[romid].offset, len);
@@ -323,6 +690,9 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 				if (dst == nullptr || src == nullptr)
 					throw NaomiCartException(Ts("Invalid ROM"));
 				memcpy(dst, src, game->blobs[romid].length);
+#ifdef NAOMI_ROM_CACHE
+				romCache.written(game->blobs[romid].offset, len);
+#endif
 				DEBUG_LOG(NAOMI, "Copied: %x bytes from %07x to %07x", game->blobs[romid].length, game->blobs[romid].src_offset, game->blobs[romid].offset);
 			}
 			else
@@ -346,6 +716,22 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 					else
 						continue;
 				}
+				auto readBlob = [&](u8 *dst) {
+					const u32 n = file->Read(dst, len);
+					if (n != std::min<size_t>(len, file->length()))
+						throw NaomiCartException(strprintf(T("Invalid ROM: cannot read %s"), game->blobs[romid].filename));
+					// A damaged archive member loads as it always did, but is never cached.
+					if (n == file->length() && !file->checkEnd())
+					{
+						WARN_LOG(NAOMI, "%s: checksum error in the archive", game->blobs[romid].filename);
+#ifdef NAOMI_ROM_CACHE
+						romCache.abandon("checksum error");
+#endif
+					}
+					if (n < len)
+						memset(dst + n, 0xFF, len - n);
+					return n;
+				};
 				switch (game->blobs[romid].blob_type)
 				{
 					case Normal:
@@ -353,7 +739,10 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 							u8 *dst = (u8 *)CurrentCartridge->GetPtr(game->blobs[romid].offset, len);
 							if (dst == nullptr)
 								throw NaomiCartException(strprintf(T("Invalid ROM: truncated %s"), game->blobs[romid].filename));
-							u32 read = file->Read(dst, game->blobs[romid].length);
+							u32 read = readBlob(dst);
+#ifdef NAOMI_ROM_CACHE
+							romCache.written(game->blobs[romid].offset, len);
+#endif
 							if (config::GGPOEnable)
 								md5.add(dst, game->blobs[romid].length);
 							DEBUG_LOG(NAOMI, "Mapped %s: %x bytes at %07x", game->blobs[romid].filename, read, game->blobs[romid].offset);
@@ -362,18 +751,20 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 
 					case InterleavedWord:
 						{
-							u8 *buf = (u8 *)malloc(game->blobs[romid].length);
-							if (buf == nullptr)
+							std::unique_ptr<u8[]> buf(new (std::nothrow) u8[len]);
+							if (!buf)
 								throw NaomiCartException(Ts("Memory allocation failed"));
-
-							u32 read = file->Read(buf, game->blobs[romid].length);
-							u16 *to = (u16 *)CurrentCartridge->GetPtr(game->blobs[romid].offset, len);
+							u32 read = readBlob(buf.get());
+							u32 span = len * 2 - 2;
+							u16 *to = (u16 *)CurrentCartridge->GetPtr(game->blobs[romid].offset, span);
 							if (to == nullptr)
 								throw NaomiCartException(strprintf(T("Invalid ROM: truncated %s"), game->blobs[romid].filename));
-							u16 *from = (u16 *)buf;
+							u16 *from = (u16 *)buf.get();
 							for (int i = game->blobs[romid].length / 2; --i >= 0; to++)
 								*to++ = *from++;
-							free(buf);
+#ifdef NAOMI_ROM_CACHE
+							romCache.written(game->blobs[romid].offset, span);
+#endif
 							if (config::GGPOEnable)
 								md5.add((u8*)CurrentCartridge->GetPtr(game->blobs[romid].offset, len), game->blobs[romid].length);
 							DEBUG_LOG(NAOMI, "Mapped %s: %x bytes (interleaved word) at %07x", game->blobs[romid].filename, read, game->blobs[romid].offset);
@@ -431,6 +822,9 @@ static void loadMameRom(const std::string& path, const std::string& fileName, Lo
 		if (game->rotation_flag == ROT270)
 			config::Rotate90.override(true);
 
+#ifdef NAOMI_ROM_CACHE
+		romCache.finish();
+#endif
 		std::vector<u8> gdromDigest;
 		CurrentCartridge->Init(progress, config::GGPOEnable ? &gdromDigest : nullptr);
 
@@ -832,6 +1226,16 @@ int naomi_cart_GetPlatform(const char *path)
 
 Cartridge::Cartridge(u32 size)
 {
+	if (pendingRomMapping.ptr != nullptr && pendingRomMapping.size == size && size != 0)
+	{
+		RomPtr = pendingRomMapping.ptr;
+		RomSize = size;
+		romMapped = true;
+		if (pendingRomMapping.fill)
+			memset(RomPtr, 0xFF, RomSize);
+		pendingRomMapping = {};
+		return;
+	}
 	RomPtr = (u8 *)malloc(size);
 	if (RomPtr == nullptr)
 		throw NaomiCartException(Ts("Memory allocation failed"));
@@ -842,6 +1246,13 @@ Cartridge::Cartridge(u32 size)
 
 Cartridge::~Cartridge()
 {
+#ifdef NAOMI_ROM_CACHE
+	if (romMapped)
+	{
+		munmap(RomPtr, RomSize);
+		return;
+	}
+#endif
 	if (RomPtr != NULL)
 		free(RomPtr);
 }

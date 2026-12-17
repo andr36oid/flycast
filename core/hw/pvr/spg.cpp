@@ -56,13 +56,16 @@ static std::array<u64, 4> cpu_cycles;
 static u32 cpu_time_idx;
 bool SH4FastEnough;
 u32 fskip;
+#ifdef FLYCAST_A35
+static float benchSpeed;
+#endif
 
 static u32 lightgun_line = 0xffff;
 static u32 lightgun_hpos;
 static bool maple_int_pending;
 
 #ifdef LIBRETRO
-extern bool retro_refresh_av_info(double fps);
+extern void retro_setfps(double fps);
 #endif
 
 void CalculateSync()
@@ -84,7 +87,7 @@ void CalculateSync()
 	sh4_sched_request(vblank_schid, Line_Cycles);
 
 #ifdef LIBRETRO
-	retro_refresh_av_info((double)SH4_MAIN_CLOCK / ((double)Line_Cycles * (double)pvr_numscanlines));
+	retro_setfps((double)SH4_MAIN_CLOCK / ((double)Line_Cycles * (double)pvr_numscanlines));
 #endif
 }
 
@@ -196,8 +199,11 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 				++vblanks;
 				if (now - lastLog >= 1000)
 				{
+					// renders and skipped count up from the game's start, speed is the SH4's over the last frames in
+					// percent of the console's (what the speed check for frame skipping uses)
 					__android_log_print(ANDROID_LOG_INFO, "FlycastBench",
-							"vblanks=%llu ms=%llu", (unsigned long long)vblanks, (unsigned long long)now);
+							"vblanks=%llu ms=%llu renders=%u skipped=%u speed=%.1f", (unsigned long long)vblanks,
+							(unsigned long long)now, FrameCount, fskip, benchSpeed);
 #ifdef USE_OBOE
 					logOboeBenchmarkAudio();
 #endif
@@ -233,6 +239,9 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 				u64 time_span = now - real_times[cpu_time_idx];
 				float cpu_speed = ((float)cycle_span / time_span) / (SH4_MAIN_CLOCK / 100000);
 				SH4FastEnough = cpu_speed >= 85.f;
+#ifdef FLYCAST_A35
+				benchSpeed = cpu_speed;
+#endif
 			}
 			else {
 				SH4FastEnough = false;

@@ -40,8 +40,13 @@ public:
 	RegAlloc() = default;
 	virtual ~RegAlloc() = default;
 
-	void DoAlloc(RuntimeBlockInfo* block, const nreg_t* regs_avail, const nregf_t* regsf_avail)
+	void DoAlloc(RuntimeBlockInfo* block, const nreg_t* regs_avail, const nregf_t* regsf_avail, int frBase = -1,
+			int lowGprBase = -1, int r14Host = -1, int tHost = -1)
 	{
+		this->frBase = frBase;
+		this->lowGprBase = lowGprBase;
+		this->r14Host = r14Host;
+		this->tHost = tHost;
 		this->block = block;
 		SSAOptimizer optim(block);
 		optim.AddVersionPass();
@@ -189,6 +194,8 @@ public:
 				for (u32 i = 0; i < param->count(); i++)
 				{
 					Sh4RegType reg = (Sh4RegType)(param->_reg + i);
+					if (HasFixedFr(reg) || FixedInt(reg) >= 0)
+						continue;
 					if (IsLoopControlReg(reg))
 						return LoopControlReg;
 					if (param->count() > MaxVecSize)
@@ -218,6 +225,8 @@ public:
 				for (u32 i = 0; i < param->count(); i++)
 				{
 					Sh4RegType reg = (Sh4RegType)(param->_reg + i);
+					if (HasFixedFr(reg) || FixedInt(reg) >= 0)
+						continue;
 					if (IsLoopControlReg(reg))
 						return LoopControlReg;
 					if (param->count() > MaxVecSize)
@@ -361,6 +370,61 @@ public:
 	size_t PinnedCount() const { return pinned.size(); }
 
 #ifdef FLYCAST_A35_FIGHT_JIT
+	// After OpBegin, a result can go straight to the context if its
+	// destination would be written back here and no later allocated
+	// operand consumes that version. Wide vector reads use the context.
+	bool CanStoreResult(const shil_param& dest)
+	{
+		for (u32 lane = 0; lane < dest.count(); ++lane)
+		{
+			const auto reg = static_cast<Sh4RegType>(dest._reg + lane);
+			auto it = reg_alloced.find(reg);
+			if (it == reg_alloced.end() || !it->second.write_back)
+				return false; // includes pinned registers
+			for (size_t i = opnum + 1; i < block->oplist.size(); ++i)
+			{
+				auto *next = &block->oplist[i];
+				if (UsesReg(next, reg, dest.version[lane], false))
+					return false;
+				if (DefsReg(next, reg, false) || DefsReg(next, reg, true))
+					break;
+			}
+		}
+		return true;
+	}
+
+	// Drop the unfilled mappings, including for optional vector gathers.
+	// Pending source evictions are still completed by OpEnd as usual.
+	void StoredResult(const shil_param& dest)
+	{
+		for (u32 lane = 0; lane < dest.count(); ++lane)
+		{
+			const auto reg = static_cast<Sh4RegType>(dest._reg + lane);
+			reg_alloced.at(reg).write_back = false;
+			FlushReg(reg, true);
+		}
+	}
+
+	// Called on a delayed conditional branch after its inputs are
+	// allocated. Keep the existing T mapping until Cleanup if the slot
+	// cannot change T or flush the mapping. Its usual writeback has
+	// already happened. Leave loop and region plans alone.
+	bool PinDelayedT()
+	{
+		if (!pinned.empty() || !IsAllocg(reg_sr_T))
+			return false;
+		for (size_t i = opnum + 1; i < block->oplist.size(); ++i)
+		{
+			auto *next = &block->oplist[i];
+			if (!IsLoopSafeOp(next->op) || DefsReg(next, reg_sr_T, false)
+					|| DefsReg(next, reg_sr_T, true))
+				return false;
+		}
+		if (FixedInt(reg_sr_T) < 0)
+			pinned[reg_sr_T] = { false, false };
+		return true;
+	}
+
 	// Use the same host registers for this guest set at each block entry.
 	// Versions remain local to each block's SSA allocation.
 	void PinRegionRegisters(const std::array<Sh4RegType, 3>& registers)
@@ -560,14 +624,44 @@ private:
 		return reg >= reg_fr_0 && reg <= reg_xf_15;
 	}
 
+	// Like fixed FRs, these mappings live outside the local spill pool.
+	// In particular CanStoreResult must never discard a pinned result.
+	int lowGprBase = -1;
+	int r14Host = -1;
+	int tHost = -1;
+	int FixedInt(Sh4RegType reg) const
+	{
+		if (lowGprBase >= 0 && reg >= reg_r0 && reg <= reg_r7)
+			return lowGprBase + (reg - reg_r0);
+		if (reg == reg_r14)
+			return r14Host;
+		if (reg == reg_sr_T)
+			return tHost;
+		return -1;
+	}
+
 	nreg_t mapg(Sh4RegType reg)
 	{
+		const int fixed = FixedInt(reg);
+		if (fixed >= 0)
+			return (nreg_t)fixed;
 		verify(reg_alloced.count(reg));
 		return (nreg_t)reg_alloced[reg].host_reg;
 	}
 
+	// A fixed FR bank belongs to the main loop, outside reg_alloced.
+	// No per-op spills, direct result stores, vector flushes, loop or
+	// region allocations may evict or write back these mappings.
+	int frBase = -1;
+	bool HasFixedFr(Sh4RegType reg) const
+	{
+		return frBase >= 0 && reg >= reg_fr_0 && reg <= reg_fr_15;
+	}
+
 	nregf_t mapf(Sh4RegType reg)
 	{
+		if (HasFixedFr(reg))
+			return (nregf_t)(frBase + reg - reg_fr_0);
 		verify(reg_alloced.count(reg));
 		return (nregf_t)reg_alloced[reg].host_reg;
 	}
@@ -576,14 +670,14 @@ private:
 	{
 		if (!IsFloat(reg))
 			return false;
-		return reg_alloced.find(reg) != reg_alloced.end();
+		return HasFixedFr(reg) || reg_alloced.find(reg) != reg_alloced.end();
 	}
 
 	bool IsAllocg(Sh4RegType reg)
 	{
 		if (IsFloat(reg))
 			return false;
-		return reg_alloced.find(reg) != reg_alloced.end();
+		return FixedInt(reg) >= 0 || reg_alloced.find(reg) != reg_alloced.end();
 	}
 
 	bool IsAllocAny(Sh4RegType reg)
@@ -653,6 +747,8 @@ private:
 		for (u32 i = 0; i < param.count(); i++)
 		{
 			Sh4RegType sh4reg = (Sh4RegType)(param._reg + i);
+			if (HasFixedFr(sh4reg) || FixedInt(sh4reg) >= 0)
+				continue;
 			auto it = reg_alloced.find(sh4reg);
 			if (it == reg_alloced.end())
 			{
@@ -735,6 +831,8 @@ private:
 		for (u32 i = 0; i < param.count(); i++)
 		{
 			Sh4RegType sh4reg = (Sh4RegType)(param._reg + i);
+			if (HasFixedFr(sh4reg) || FixedInt(sh4reg) >= 0)
+				continue;
 			auto it = reg_alloced.find(sh4reg);
 			if (it == reg_alloced.end())
 			{

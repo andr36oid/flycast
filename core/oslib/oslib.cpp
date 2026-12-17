@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "oslib.h"
+#include <algorithm>
 #include "stdclass.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
@@ -115,6 +116,55 @@ std::string getArcadeFlashPath()
 		return get_game_save_prefix();
 }
 
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+// andr36oid: BIOS files live in the bios folder of a games card (bios/dc_boot.bin, or bios/dc/dc_boot.bin as
+// RetroArch keeps them). After the folders set in Flycast, look in the bios and bios/dc folders of the volume the
+// game is on, then of the other volumes under /storage.
+#include <dirent.h>
+static std::vector<std::string> cardBiosFolders()
+{
+	std::vector<std::string> roots;
+	const std::string& game = settings.content.path;
+	if (game.rfind("/storage/", 0) == 0)
+	{
+		const size_t end = game.find('/', 9);
+		if (end != std::string::npos)
+			roots.push_back(game.substr(0, end));
+	}
+	if (DIR *dir = opendir("/storage"))
+	{
+		while (dirent *entry = readdir(dir))
+		{
+			const std::string name = entry->d_name;
+			if (name == "." || name == ".." || name == "self")
+				continue;
+			const std::string root = "/storage/" + name;
+			if (std::find(roots.begin(), roots.end(), root) == roots.end())
+				roots.push_back(root);
+		}
+		closedir(dir);
+	}
+	std::vector<std::string> folders;
+	for (const auto& root : roots)
+	{
+		folders.push_back(root + "/bios");
+		folders.push_back(root + "/bios/dc");
+	}
+	return folders;
+}
+
+static std::string findInCardBios(const std::string& name)
+{
+	for (const auto& folder : cardBiosFolders())
+	{
+		const std::string path = folder + "/" + name;
+		if (access(path.c_str(), R_OK) == 0)
+			return path;
+	}
+	return "";
+}
+#endif
+
 std::string findFlash(const std::string& prefix, const std::string& names)
 {
 	const size_t npos = std::string::npos;
@@ -152,6 +202,11 @@ std::string findFlash(const std::string& prefix, const std::string& names)
 			} catch (const hostfs::StorageException& e) {
 			}
 		}
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+		fullpath = findInCardBios(name);
+		if (!fullpath.empty())
+			return fullpath;
+#endif
 
 		start = semicolon;
 		if (start != npos)
@@ -192,6 +247,11 @@ std::string findNaomiBios(const std::string& name)
 		} catch (const hostfs::StorageException& e) {
 		}
 	}
+#if defined(__ANDROID__) && !defined(LIBRETRO)
+	fullpath = findInCardBios(name);
+	if (!fullpath.empty())
+		return fullpath;
+#endif
 	return "";
 }
 

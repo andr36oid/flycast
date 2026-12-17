@@ -40,7 +40,10 @@ public:
 	static void Create(retro_hw_render_interface_vulkan *render_if);
 
 	u32 GetGraphicsQueueFamilyIndex() const { return retro_render_if->queue_index; }
-	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio);
+	// uMax and vMax: the part of the image the game pass used (the app's Mali dynamic resolution, off here).
+	// RetroArch shows the whole image.
+	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio,
+			float uMax = 1.f, float vMax = 1.f);
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height) { return false; }
 
 	vk::PhysicalDevice GetPhysicalDevice() const { return physicalDevice; }

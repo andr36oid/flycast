@@ -142,3 +142,24 @@ SzArchive::~SzArchive()
 		SzArEx_Free(&szarchive, &g_Alloc);
 	}
 }
+
+std::string SzArchive::directoryHash()
+{
+	u64 h = 1469598103934665603ull;
+	auto mix = [&h](u64 v) { h = (h ^ v) * 1099511628211ull; };
+	std::vector<UInt16> name;
+	for (UInt32 i = 0; i < szarchive.NumFiles; i++)
+	{
+		if (SzArEx_IsDir(&szarchive, i))
+			continue;
+		if (!SzBitWithVals_Check(&szarchive.CRCs, i))
+			return {};
+		name.resize(SzArEx_GetFileNameUtf16(&szarchive, i, nullptr));
+		SzArEx_GetFileNameUtf16(&szarchive, i, name.data());
+		for (UInt16 c : name)
+			mix(c);
+		mix(SzArEx_GetFileSize(&szarchive, i));
+		mix(szarchive.CRCs.Vals[i]);
+	}
+	return "7z " + std::to_string(h);
+}
