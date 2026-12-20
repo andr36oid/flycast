@@ -21,7 +21,7 @@ android {
         applicationId = "com.flycast.emulator"
         minSdk = 21
         targetSdk = 36
-        versionCode = 3307
+        versionCode = 3308
         versionName = "${gitVersionName()}-andr36oid"
         vectorDrawables.useSupportLibrary = true
         ndk {

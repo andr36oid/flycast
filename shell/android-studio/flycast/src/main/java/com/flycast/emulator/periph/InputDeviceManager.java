@@ -10,11 +10,10 @@ import android.view.InputDevice;
 import com.flycast.emulator.Emulator;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.apache.commons.lang3.ArrayUtils;
 
@@ -24,7 +23,10 @@ public final class InputDeviceManager implements InputManager.InputDeviceListene
     static { System.loadLibrary("flycast"); }
     private static final InputDeviceManager INSTANCE = new InputDeviceManager();
     private InputManager inputManager;
-    private int maple_port = 0;
+    // Android input ID -> native ID. joyMouse's passthrough uses the real pad's ID.
+    private final Map<Integer, Integer> routes = new HashMap<>();
+    private final Map<Integer, Integer> padPorts = new HashMap<>();
+    private int builtInId;
 
     private boolean hasTouchscreen = false;
 
@@ -34,7 +36,6 @@ public final class InputDeviceManager implements InputManager.InputDeviceListene
         long stopTime;
     }
     private Map<Integer, VibrationParams> vibParams = new HashMap<>();
-    private Set<Integer> knownDevices = new HashSet<>();
 
     public InputDeviceManager()
     {
@@ -43,14 +44,37 @@ public final class InputDeviceManager implements InputManager.InputDeviceListene
 
     public void startListening(Context applicationContext)
     {
-        knownDevices.clear();
-        maple_port = 0;
+        routes.clear();
+        padPorts.clear();
+        builtInId = 0;
         hasTouchscreen = applicationContext.getPackageManager().hasSystemFeature("android.hardware.touchscreen");
         if (hasTouchscreen)
             joystickAdded(VIRTUAL_GAMEPAD_ID, null, 0, null,
                     null, null, getVibrator(VIRTUAL_GAMEPAD_ID) != null);
         inputManager = (InputManager)applicationContext.getSystemService(Context.INPUT_SERVICE);
         inputManager.registerInputDeviceListener(this, null);
+        openBuiltInPad();
+    }
+
+    private static boolean isBuiltInPad(InputDevice device) {
+        return device != null && !device.isVirtual()
+                && device.getVendorId() == 0x484b && device.getProductId() == 0x1100
+                && "GO-Super Gamepad".equals(device.getName())
+                && device.supportsSource(InputDevice.SOURCE_GAMEPAD)
+                && device.supportsSource(InputDevice.SOURCE_JOYSTICK);
+    }
+
+    private void openBuiltInPad() {
+        if (inputManager == null || builtInId != 0)
+            return;
+        // The built-in pad exists before joyMouse can clone it. Android assigns
+        // increasing IDs, but the order returned by getInputDeviceIds can vary.
+        int first = 0;
+        for (int id : inputManager.getInputDeviceIds())
+            if (id > 0 && (first == 0 || id < first) && isBuiltInPad(inputManager.getInputDevice(id)))
+                first = id;
+        if (first != 0)
+            resolveDevice(first);
     }
 
     public void stopListening()
@@ -64,18 +88,25 @@ public final class InputDeviceManager implements InputManager.InputDeviceListene
 
     @Override
     public void onInputDeviceAdded(int i) {
+        openBuiltInPad();
     }
 
     @Override
     public void onInputDeviceRemoved(int i) {
-        if (maple_port > 0)
-            maple_port--;
+        Integer nativeId = routes.remove(i);
+        if (nativeId == null || nativeId != i)
+            return;
+        padPorts.remove(i);
         joystickRemoved(i);
-        knownDevices.remove(i);
+        if (i == builtInId) {
+            routes.values().removeAll(Collections.singleton(i));
+            builtInId = 0;
+        }
     }
 
     @Override
     public void onInputDeviceChanged(int i) {
+        openBuiltInPad();
     }
 
     private Vibrator getVibrator(int i) {
@@ -192,18 +223,28 @@ public final class InputDeviceManager implements InputManager.InputDeviceListene
         return hasTouchscreen;
     }
 
-    private boolean createDevice(int id)
+    private int resolveDevice(int id)
     {
         if (id == 0)
-            return false;
-        if (knownDevices.contains(id))
-            return true;
+            return 0;
+        Integer nativeId = routes.get(id);
+        if (nativeId != null)
+            return nativeId;
         InputDevice device = InputDevice.getDevice(id);
         if (device == null || (device.getSources() & InputDevice.SOURCE_CLASS_BUTTON) != InputDevice.SOURCE_CLASS_BUTTON)
-            return false;
+            return 0;
+        if (isBuiltInPad(device)) {
+            if (builtInId != 0) {
+                routes.put(id, builtInId);
+                return builtInId;
+            }
+            builtInId = id;
+        }
         int port = 0;
         if ((device.getSources() & InputDevice.SOURCE_CLASS_JOYSTICK) == InputDevice.SOURCE_CLASS_JOYSTICK) {
-            port = this.maple_port == 3 ? 3 : this.maple_port++;
+            while (port < 3 && padPorts.containsValue(port))
+                port++;
+            padPorts.put(id, port);
         }
         List<InputDevice.MotionRange> axes = device.getMotionRanges();
         List<Integer> fullAxes = new ArrayList<>();
@@ -220,18 +261,20 @@ public final class InputDeviceManager implements InputManager.InputDeviceListene
         joystickAdded(id, device.getName(), port, device.getDescriptor(),
                 ArrayUtils.toPrimitive(fullAxes.toArray(new Integer[0])), ArrayUtils.toPrimitive(halfAxes.toArray(new Integer[0])),
                 getVibrator(id) != null);
-        knownDevices.add(id);
-        return true;
+        routes.put(id, id);
+        return id;
     }
     public boolean buttonEvent(int id, int button, boolean pressed)
     {
-        if (!createDevice(id))
+        id = resolveDevice(id);
+        if (id == 0)
             return false;
         return joystickButtonEvent(id, button, pressed);
     }
     public boolean axisEvent(int id, int button, int value)
     {
-        if (!createDevice(id))
+        id = resolveDevice(id);
+        if (id == 0)
             return false;
         return joystickAxisEvent(id, button, value);
     }
